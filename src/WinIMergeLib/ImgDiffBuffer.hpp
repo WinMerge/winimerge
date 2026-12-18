@@ -1143,6 +1143,15 @@ public:
 			return;
 
 		PreprocessImages();
+		ComparePreprocessedImages();
+	}
+
+	// Preprocessing does not read the offsets, so a change of offsets alone
+	// only needs this part of CompareImages().
+	void ComparePreprocessedImages()
+	{
+		if (m_nImages <= 1)
+			return;
 
 		InitializeDiff();
 		if (m_nImages == 2)
@@ -1433,8 +1442,7 @@ public:
 			m_offset[i].x = offset[i].x - minx;
 			m_offset[i].y = offset[i].y - miny;
 		}
-		CompareImages();
-		RefreshImages();
+		ComparePreprocessedImages();
 	}
 
 	bool ConvertToRealPos(int pane, int x, int y, int& rx, int& ry, bool clamp = true) const
