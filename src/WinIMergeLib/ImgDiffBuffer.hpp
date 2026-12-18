@@ -1696,7 +1696,16 @@ protected:
 	{
 		Size<unsigned> size = GetMaxWidthHeight();
 		for (int i = 0; i < m_nImages; ++i)
-			m_imgDiff[i].setSize(size.cx, size.cy);
+		{
+			// An image of the canvas size is kept rather than allocated and
+			// cleared again, since CopyPreprocessedImageToDiffImage() writes
+			// all of its pixels.  Marking it modified, as setSize() does,
+			// makes the panes rebuild their display copy of it.
+			if (m_imgDiff[i].width() == size.cx && m_imgDiff[i].height() == size.cy && m_imgDiff[i].depth() == 32)
+				m_imgDiff[i].getFipImage()->setModified(true);
+			else
+				m_imgDiff[i].setSize(size.cx, size.cy);
+		}
 	}
 
 	void CompareImages2(int pane1, int pane2, DiffBlocks& diff)
@@ -2076,23 +2085,28 @@ protected:
 		m_wipePosition_old = m_wipePosition;
 	}
 
+	// Writes every pixel of the canvas: the image at its offset, and around
+	// it zero, whose alpha of 0 marks the pixels no image covers.
 	void CopyPreprocessedImageToDiffImage(int dst)
 	{
-		unsigned w = m_imgPreprocessed[dst].width();
-		unsigned h = m_imgPreprocessed[dst].height();
-		unsigned offset_x = m_offset[dst].x;
-		for (unsigned y = 0; y < h; ++y)
+		const unsigned w = m_imgPreprocessed[dst].width();
+		const unsigned h = m_imgPreprocessed[dst].height();
+		const unsigned canvasWidth = m_imgDiff[dst].width();
+		const unsigned canvasHeight = m_imgDiff[dst].height();
+		const unsigned offset_x = m_offset[dst].x;
+		const unsigned offset_y = m_offset[dst].y;
+		for (unsigned y = 0; y < canvasHeight; ++y)
 		{
-			const unsigned char *scanline_src = m_imgPreprocessed[dst].scanLine(y);
-			unsigned char *scanline_dst = m_imgDiff[dst].scanLine(y + m_offset[dst].y);
-			for (unsigned x = 0; x < w; ++x)
+			unsigned char *scanline_dst = m_imgDiff[dst].scanLine(y);
+			if (w == 0 || y < offset_y || y >= offset_y + h)
 			{
-				scanline_dst[(x + offset_x) * 4 + 0] = scanline_src[x * 4 + 0];
-				scanline_dst[(x + offset_x) * 4 + 1] = scanline_src[x * 4 + 1];
-				scanline_dst[(x + offset_x) * 4 + 2] = scanline_src[x * 4 + 2];
-				scanline_dst[(x + offset_x) * 4 + 3] = scanline_src[x * 4 + 3];
+				memset(scanline_dst, 0, canvasWidth * 4);
+				continue;
 			}
-		}	
+			memset(scanline_dst, 0, offset_x * 4);
+			memcpy(scanline_dst + offset_x * 4, m_imgPreprocessed[dst].scanLine(y - offset_y), w * 4);
+			memset(scanline_dst + (offset_x + w) * 4, 0, (canvasWidth - offset_x - w) * 4);
+		}
 	}
 
 	void XorImages2(int src, int dst)
