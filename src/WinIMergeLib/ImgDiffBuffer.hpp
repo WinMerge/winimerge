@@ -1958,45 +1958,60 @@ protected:
 		const unsigned h = m_imgDiff[pane].height();
 		const BlendTable blend = MakeBlendTable(m_diffColor);
 		const BlendTable blendSel = MakeBlendTable(m_selDiffColor);
+		enum { UNMARKED, MARKED, SELECTED };
+		std::vector<unsigned char> blockMarks(diff.width());
 
+		// A block row at a time, then a pixel row at a time across it: one
+		// scanline lookup per row, and the pixels in memory order.
 		for (unsigned by = 0; by < diff.height(); ++by)
 		{
+			bool anyMarked = false;
 			for (unsigned bx = 0; bx < diff.width(); ++bx)
 			{
 				int diffIndex = diff(bx, by);
+				blockMarks[bx] = UNMARKED;
 				if (diffIndex != 0 && (
 					(pane == 0 && m_diffInfos[diffIndex - 1].op != OP_3RDONLY) ||
 					(pane == 1) ||
 					(pane == 2 && m_diffInfos[diffIndex - 1].op != OP_1STONLY)
 					))
 				{
-					const bool selected = (diffIndex - 1 == m_currentDiffIndex);
+					blockMarks[bx] = (diffIndex - 1 == m_currentDiffIndex) ? SELECTED : MARKED;
+					anyMarked = true;
+				}
+			}
+			if (!anyMarked)
+				continue;
+			unsigned bsy = (h - by * m_diffBlockSize < m_diffBlockSize) ? (h - by * m_diffBlockSize) : m_diffBlockSize;
+			for (unsigned i = 0; i < bsy; ++i)
+			{
+				unsigned y = by * m_diffBlockSize + i;
+				unsigned char *scanline = m_imgDiff[pane].scanLine(y);
+				for (unsigned bx = 0; bx < diff.width(); ++bx)
+				{
+					if (blockMarks[bx] == UNMARKED)
+						continue;
+					const bool selected = (blockMarks[bx] == SELECTED);
 					Image::Color color = selected ? m_selDiffColor : m_diffColor;
 					Image::Color colorDeleted = selected ? m_selDiffDeletedColor : m_diffDeletedColor;
 					const BlendTable& table = selected ? blendSel : blend;
-					unsigned bsy = (h - by * m_diffBlockSize < m_diffBlockSize) ? (h - by * m_diffBlockSize) : m_diffBlockSize;
-					for (unsigned i = 0; i < bsy; ++i)
+					unsigned bsx = (w - bx * m_diffBlockSize < m_diffBlockSize) ? (w - bx * m_diffBlockSize) : m_diffBlockSize;
+					for (unsigned j = 0; j < bsx; ++j)
 					{
-						unsigned y = by * m_diffBlockSize + i;
-						unsigned char *scanline = m_imgDiff[pane].scanLine(y);
-						unsigned bsx = (w - bx * m_diffBlockSize < m_diffBlockSize) ? (w - bx * m_diffBlockSize) : m_diffBlockSize;
-						for (unsigned j = 0; j < bsx; ++j)
+						unsigned x = bx * m_diffBlockSize + j;
+						if (scanline[x * 4 + 3] != 0)
 						{
-							unsigned x = bx * m_diffBlockSize + j;
-							if (scanline[x * 4 + 3] != 0)
-							{
-								scanline[x * 4 + 0] = table.b[scanline[x * 4 + 0]];
-								scanline[x * 4 + 1] = table.g[scanline[x * 4 + 1]];
-								scanline[x * 4 + 2] = table.r[scanline[x * 4 + 2]];
-							}
-							else
-							{
-								Image::Color dcolor = GetDiffColorFromPosition(pane, x, y, color, colorDeleted);
-								scanline[x * 4 + 0] = Image::valueB(dcolor);
-								scanline[x * 4 + 1] = Image::valueG(dcolor);
-								scanline[x * 4 + 2] = Image::valueR(dcolor);
-								scanline[x * 4 + 3] = static_cast<unsigned char>(0xff * m_diffColorAlpha);
-							}
+							scanline[x * 4 + 0] = table.b[scanline[x * 4 + 0]];
+							scanline[x * 4 + 1] = table.g[scanline[x * 4 + 1]];
+							scanline[x * 4 + 2] = table.r[scanline[x * 4 + 2]];
+						}
+						else
+						{
+							Image::Color dcolor = GetDiffColorFromPosition(pane, x, y, color, colorDeleted);
+							scanline[x * 4 + 0] = Image::valueB(dcolor);
+							scanline[x * 4 + 1] = Image::valueG(dcolor);
+							scanline[x * 4 + 2] = Image::valueR(dcolor);
+							scanline[x * 4 + 3] = static_cast<unsigned char>(0xff * m_diffColorAlpha);
 						}
 					}
 				}
