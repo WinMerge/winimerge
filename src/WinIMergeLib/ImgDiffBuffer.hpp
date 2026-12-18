@@ -1744,6 +1744,14 @@ protected:
 					}
 					for (unsigned x = 0; x < wmax; ++x)
 					{
+						// A block marked as differing stays so: skip the rest
+						// of it, which on images that differ throughout leaves
+						// a few pixels to compare per block.
+						if (diff(x / m_diffBlockSize, by) == -1)
+						{
+							x = (x / m_diffBlockSize + 1) * m_diffBlockSize - 1;
+							continue;
+						}
 						if (x < x1min || x > x1max || x < x2min || x > x2max)
 							diff(x / m_diffBlockSize, by) = -1;
 						else
