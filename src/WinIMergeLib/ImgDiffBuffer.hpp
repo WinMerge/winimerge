@@ -1915,10 +1915,32 @@ protected:
 		return diffColor;
 	}
 
+	// The difference color blended over each value a channel can hold,
+	// computed with the same expression a pixel at a time would use, so a
+	// lookup gives the same result as the blend for a fraction of the cost.
+	struct BlendTable
+	{
+		unsigned char b[256], g[256], r[256];
+	};
+
+	BlendTable MakeBlendTable(Image::Color color) const
+	{
+		BlendTable table;
+		for (int v = 0; v < 256; ++v)
+		{
+			table.b[v] = static_cast<unsigned char>(v * (1 - m_diffColorAlpha) + Image::valueB(color) * m_diffColorAlpha);
+			table.g[v] = static_cast<unsigned char>(v * (1 - m_diffColorAlpha) + Image::valueG(color) * m_diffColorAlpha);
+			table.r[v] = static_cast<unsigned char>(v * (1 - m_diffColorAlpha) + Image::valueR(color) * m_diffColorAlpha);
+		}
+		return table;
+	}
+
 	void MarkDiff(int pane, const DiffBlocks& diff)
 	{
 		const unsigned w = m_imgDiff[pane].width();
 		const unsigned h = m_imgDiff[pane].height();
+		const BlendTable blend = MakeBlendTable(m_diffColor);
+		const BlendTable blendSel = MakeBlendTable(m_selDiffColor);
 
 		for (unsigned by = 0; by < diff.height(); ++by)
 		{
@@ -1931,8 +1953,10 @@ protected:
 					(pane == 2 && m_diffInfos[diffIndex - 1].op != OP_1STONLY)
 					))
 				{
-					Image::Color color = (diffIndex - 1 == m_currentDiffIndex) ? m_selDiffColor : m_diffColor;
-					Image::Color colorDeleted = (diffIndex - 1 == m_currentDiffIndex) ? m_selDiffDeletedColor : m_diffDeletedColor;
+					const bool selected = (diffIndex - 1 == m_currentDiffIndex);
+					Image::Color color = selected ? m_selDiffColor : m_diffColor;
+					Image::Color colorDeleted = selected ? m_selDiffDeletedColor : m_diffDeletedColor;
+					const BlendTable& table = selected ? blendSel : blend;
 					unsigned bsy = (h - by * m_diffBlockSize < m_diffBlockSize) ? (h - by * m_diffBlockSize) : m_diffBlockSize;
 					for (unsigned i = 0; i < bsy; ++i)
 					{
@@ -1944,9 +1968,9 @@ protected:
 							unsigned x = bx * m_diffBlockSize + j;
 							if (scanline[x * 4 + 3] != 0)
 							{
-								scanline[x * 4 + 0] = static_cast<unsigned char>(scanline[x * 4 + 0] * (1 - m_diffColorAlpha) + Image::valueB(color) * m_diffColorAlpha);
-								scanline[x * 4 + 1] = static_cast<unsigned char>(scanline[x * 4 + 1] * (1 - m_diffColorAlpha) + Image::valueG(color) * m_diffColorAlpha);
-								scanline[x * 4 + 2] = static_cast<unsigned char>(scanline[x * 4 + 2] * (1 - m_diffColorAlpha) + Image::valueR(color) * m_diffColorAlpha);
+								scanline[x * 4 + 0] = table.b[scanline[x * 4 + 0]];
+								scanline[x * 4 + 1] = table.g[scanline[x * 4 + 1]];
+								scanline[x * 4 + 2] = table.r[scanline[x * 4 + 2]];
 							}
 							else
 							{
