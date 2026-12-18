@@ -1761,12 +1761,77 @@ private:
 		return { rc.right, rc.bottom, rc.right + 8, rc.bottom + 8 };
 	}
 
-	void ChildWnd_OnKeyDown(HWND hwnd, const Event& evt)
+	void ChildWnd_OnKeyDown(HWND hwnd, const Event& evt, int repeatCount)
 	{
 		if (evt.keycode == VK_ESCAPE)
 			Cancel();
 		else if (evt.keycode == VK_RETURN)
 			PasteAndDeleteOverlappedImage(evt.pane);
+		else if (IsArrowKey(evt.keycode))
+			MoveLargestImageByArrowKey(hwnd, evt.keycode, repeatCount);
+	}
+
+	static bool IsArrowKey(WPARAM key)
+	{
+		return key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN;
+	}
+
+	// The image with the most pixels, and of those the first.
+	int GetLargestImagePane() const
+	{
+		int largestPane = 0;
+		long long largestArea = -1;
+		for (int pane = 0; pane < m_nImages; ++pane)
+		{
+			const long long area = static_cast<long long>(m_buffer.GetImageWidth(pane)) * m_buffer.GetImageHeight(pane);
+			if (area > largestArea)
+			{
+				largestPane = pane;
+				largestArea = area;
+			}
+		}
+		return largestPane;
+	}
+
+	// Arrow keys move the largest image by 1 pixel, and by 10 with Ctrl.
+	// Shift+arrow keys, which move the active pane, are left to the host.
+	void MoveLargestImageByArrowKey(HWND hwnd, int keycode, int repeatCount)
+	{
+		if (m_nImages <= 1 || GetKeyState(VK_SHIFT) < 0 || GetKeyState(VK_MENU) < 0)
+			return;
+		const int step = (GetKeyState(VK_CONTROL) < 0) ? 10 : 1;
+		int dx = 0, dy = 0;
+		auto addKey = [&](WPARAM key, int count)
+		{
+			count = (std::max)(count, 1);
+			dx += ((key == VK_RIGHT) - (key == VK_LEFT)) * step * count;
+			dy += ((key == VK_DOWN) - (key == VK_UP)) * step * count;
+		};
+		addKey(keycode, repeatCount);
+		// Each move compares the images again, which on large images takes
+		// longer than the key repeat interval.  Key presses that come in
+		// meanwhile, as the repeat count of a held key or as presses of
+		// their own, are all taken into this move, so the image goes as far
+		// as the keys say in fewer steps and stops when they stop.  Arrow
+		// key releases are taken out with them; any other key message, such
+		// as a modifier key going down or up, ends the run, so every key
+		// taken in was pressed with the same modifiers as this one.
+		MSG msg;
+		while (PeekMessage(&msg, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) &&
+			(msg.message == WM_KEYDOWN || msg.message == WM_KEYUP) &&
+			msg.hwnd == hwnd && IsArrowKey(msg.wParam))
+		{
+			PeekMessage(&msg, nullptr, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE);
+			if (msg.message == WM_KEYDOWN)
+				addKey(msg.wParam, LOWORD(msg.lParam));
+		}
+		if (dx == 0 && dy == 0)
+			return;
+		AddImageOffset(GetLargestImagePane(), dx, dy);
+		// Input outranks WM_PAINT: without this, a held key would leave the
+		// panes unpainted until it is released.
+		for (int pane = 0; pane < m_nImages; ++pane)
+			UpdateWindow(m_imgWindow[pane].GetHWND());
 	}
 
 	void ChildWnd_OnLButtonDown(HWND hwnd, const Event& evt)
@@ -2140,7 +2205,7 @@ private:
 		switch (iMsg)
 		{
 		case WM_KEYDOWN:
-			pImgWnd->ChildWnd_OnKeyDown(hwnd, evt);
+			pImgWnd->ChildWnd_OnKeyDown(hwnd, evt, LOWORD(lParam));
 			break;
 		case WM_LBUTTONDOWN:
 			pImgWnd->ChildWnd_OnLButtonDown(hwnd, evt);
