@@ -1786,6 +1786,13 @@ protected:
 	void FloodFill8Directions(DiffBlocks& data, int x, int y, unsigned val)
 	{
 		std::vector<Point<int> > stack;
+		// Only blocks still waiting for a label go on the stack: on a large
+		// differing area most neighbors already have one.
+		auto push = [&](int px, int py)
+		{
+			if (data(px, py) == -1)
+				stack.push_back(Point<int>(px, py));
+		};
 		stack.push_back(Point<int>(x, y));
 		while (!stack.empty())
 		{
@@ -1798,24 +1805,24 @@ protected:
 			data(x, y) = val;
 			if (x + 1 < static_cast<int>(data.width()))
 			{
-				stack.push_back(Point<int>(x + 1, y));
+				push(x + 1, y);
 				if (y + 1 < static_cast<int>(data.height()))
-					stack.push_back(Point<int>(x + 1, y + 1));
+					push(x + 1, y + 1);
 				if (y - 1 >= 0)
-					stack.push_back(Point<int>(x + 1, y - 1));
+					push(x + 1, y - 1);
 			}
 			if (x - 1 >= 0)
 			{
-				stack.push_back(Point<int>(x - 1, y));
+				push(x - 1, y);
 				if (y + 1 < static_cast<int>(data.height()))
-					stack.push_back(Point<int>(x - 1, y + 1));
+					push(x - 1, y + 1);
 				if (y - 1 >= 0)
-					stack.push_back(Point<int>(x - 1, y - 1));
+					push(x - 1, y - 1);
 			}
 			if (y + 1 < static_cast<int>(data.height()))
-				stack.push_back(Point<int>(x, y + 1));
+				push(x, y + 1);
 			if (y - 1 >= 0)
-				stack.push_back(Point<int>(x, y - 1));
+				push(x, y - 1);
 		}
 	}
 
