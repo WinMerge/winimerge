@@ -1809,75 +1809,89 @@ protected:
 		}
 	}
 		
-	void FloodFill8Directions(DiffBlocks& data, int x, int y, unsigned val)
-	{
-		std::vector<Point<int> > stack;
-		// Only blocks still waiting for a label go on the stack: on a large
-		// differing area most neighbors already have one.
-		auto push = [&](int px, int py)
-		{
-			if (data(px, py) == -1)
-				stack.push_back(Point<int>(px, py));
-		};
-		stack.push_back(Point<int>(x, y));
-		while (!stack.empty())
-		{
-			const Point<int>& pt = stack.back();
-			const int x = pt.x;
-			const int y = pt.y;
-			stack.pop_back();
-			if (data(x, y) != -1)
-				continue;
-			data(x, y) = val;
-			if (x + 1 < static_cast<int>(data.width()))
-			{
-				push(x + 1, y);
-				if (y + 1 < static_cast<int>(data.height()))
-					push(x + 1, y + 1);
-				if (y - 1 >= 0)
-					push(x + 1, y - 1);
-			}
-			if (x - 1 >= 0)
-			{
-				push(x - 1, y);
-				if (y + 1 < static_cast<int>(data.height()))
-					push(x - 1, y + 1);
-				if (y - 1 >= 0)
-					push(x - 1, y - 1);
-			}
-			if (y + 1 < static_cast<int>(data.height()))
-				push(x, y + 1);
-			if (y - 1 >= 0)
-				push(x, y - 1);
-		}
-	}
-
+	/**
+	 * @brief Numbers the groups of adjacent differing blocks (-1), diagonals
+	 * included, from 1 in the order of their first blocks, row by row from the
+	 * top left, and adds a DiffInfo with the bounding box of each.
+	 *
+	 * The first pass gives each block the label of a neighbor it has already
+	 * passed, or a new one, and notes which labels turn out to belong to one
+	 * group; the second replaces the labels with the numbers of their groups.
+	 * Both go through the blocks once in memory order, whatever the shape of
+	 * the groups.
+	 */
 	int MarkDiffIndex(DiffBlocks& diff)
 	{
-		int diffCount = 0;
-		for (unsigned by = 0; by < diff.height(); ++by)
+		const int w = static_cast<int>(diff.width());
+		const int h = static_cast<int>(diff.height());
+		if (w == 0 || h == 0)
+			return 0;
+		// parent[label] is an earlier label of the same group, or the label
+		// itself for the first one of a group.
+		std::vector<int> parent(1, 0);
+		auto findFirst = [&parent](int label)
 		{
-			for (unsigned bx = 0; bx < diff.width(); ++bx)
+			while (parent[label] != label)
+				label = parent[label] = parent[parent[label]];
+			return label;
+		};
+		const std::vector<int> noRow(w, 0);
+		for (int by = 0; by < h; ++by)
+		{
+			int *row = &diff(0, by);
+			const int *above = (by > 0) ? &diff(0, by - 1) : noRow.data();
+			for (int bx = 0; bx < w; ++bx)
 			{
-				int idx = diff(bx, by);
-				if (idx == -1)
+				if (row[bx] == 0)
+					continue;
+				if (above[bx] != 0)
 				{
-					m_diffInfos.push_back(DiffInfo(OP_DIFF, bx, by));
-					++diffCount;
-					FloodFill8Directions(diff, bx, by, diffCount);
+					// adjacent to every other neighbor passed so far
+					row[bx] = above[bx];
+					continue;
 				}
-				else if (idx != 0)
+				// left and above left are adjacent to each other
+				const int left = (bx > 0) ? (row[bx - 1] != 0 ? row[bx - 1] : above[bx - 1]) : 0;
+				const int aboveRight = (bx + 1 < w) ? above[bx + 1] : 0;
+				if (left != 0 && aboveRight != 0)
 				{
-					Rect<int>& rc = m_diffInfos[idx - 1].rc;
-					if (static_cast<int>(bx) < rc.left)
-						rc.left = bx;
-					else if (static_cast<int>(bx + 1) > rc.right)
-						rc.right = bx + 1;
-					if (static_cast<int>(by) < rc.top)
-						rc.top = by;
-					else if (static_cast<int>(by + 1) > rc.bottom)
-						rc.bottom = by + 1;
+					const int first = findFirst(left), second = findFirst(aboveRight);
+					parent[(std::max)(first, second)] = (std::min)(first, second);
 				}
+				if (left == 0 && aboveRight == 0)
+				{
+					parent.push_back(static_cast<int>(parent.size()));
+					row[bx] = parent.back();
+				}
+				else
+					row[bx] = (left != 0) ? left : aboveRight;
+			}
+		}
+
+		// The first label of a group is the one its first block got, so going
+		// through the labels in order numbers the groups in order too.
+		int diffCount = 0;
+		std::vector<int> number(parent.size(), 0);
+		for (size_t label = 1; label < parent.size(); ++label)
+		{
+			const int first = findFirst(static_cast<int>(label));
+			number[label] = (first == static_cast<int>(label)) ? ++diffCount : number[first];
+		}
+		m_diffInfos.assign(diffCount, DiffInfo(OP_NONE, 0, 0));
+		for (int by = 0; by < h; ++by)
+		{
+			int *row = &diff(0, by);
+			for (int bx = 0; bx < w; ++bx)
+			{
+				if (row[bx] == 0)
+					continue;
+				row[bx] = number[row[bx]];
+				DiffInfo& info = m_diffInfos[row[bx] - 1];
+				if (info.op == OP_NONE)
+					info = DiffInfo(OP_DIFF, bx, by);
+				info.rc.left = (std::min)(info.rc.left, bx);
+				info.rc.right = (std::max)(info.rc.right, bx + 1);
+				info.rc.bottom = by + 1;
 			}
 		}
 		return diffCount;
