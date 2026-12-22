@@ -20,6 +20,7 @@
 
 #include "FreeImagePlus.h"
 #include "ParallelRows.hpp"
+#include <functional>
 #include <vector>
 #include <algorithm>
 
@@ -297,9 +298,14 @@ public:
 		InvalidateRect(m_hWnd, NULL, erase);
 	}
 
-	void SetImage(fipWinImage *pfip)
+	/**
+	 * @brief Sets the image to show.
+	 * @param beforeDraw Called with the part of the image that is about to be drawn.
+	 */
+	void SetImage(fipWinImage *pfip, std::function<void(const RECT&)> beforeDraw)
 	{
 		m_fip = pfip;
+		m_beforeDraw = beforeDraw;
 		m_visibleRectangleSelection = false;
 		m_ptSelectionStart = {};
 		m_ptSelectionEnd   = {};
@@ -506,14 +512,10 @@ private:
 				POINT pt = ConvertLPtoDP(0, 0);
 				RECT rcImg = { pt.x, pt.y, pt.x + static_cast<int>(m_fip->getWidth() * m_zoom), pt.y + static_cast<int>(m_fip->getHeight() * m_zoom) };
 
-				if (bits && m_fip->getImageType() == FIT_BITMAP && m_fip->getBitsPerPixel() == 32)
+				if (bits)
 				{
 					GdiFlush(); // the background must be in the bitmap before it is written directly
 					DrawImage32(static_cast<BYTE *>(bits), rc.right - rc.left, rc.bottom - rc.top, rcImg);
-				}
-				else
-				{
-					m_fip->drawEx(hdcMem, rcImg, false, m_useBackColor ? &m_backColor : NULL);
 				}
 			}
 			
@@ -578,6 +580,8 @@ private:
 		std::vector<unsigned> sourceX(right - left);
 		for (int x = left; x < right; ++x)
 			sourceX[x - left] = sourcePos(x, rcImg.left, rcImg.right, m_fip->getWidth());
+		m_beforeDraw({ static_cast<LONG>(sourceX.front()), static_cast<LONG>(sourcePos(top, rcImg.top, rcImg.bottom, m_fip->getHeight())),
+			static_cast<LONG>(sourceX.back() + 1), static_cast<LONG>(sourcePos(bottom - 1, rcImg.top, rcImg.bottom, m_fip->getHeight()) + 1) });
 
 		ForEachRowBand(bottom - top, static_cast<unsigned long long>(bottom - top) * (right - left),
 			[&](unsigned begin, unsigned end)
@@ -840,6 +844,7 @@ private:
 
 	HWND m_hWnd;
 	fipWinImage *m_fip;
+	std::function<void(const RECT&)> m_beforeDraw;
 	fipWinImage m_fipOverlappedImage;
 	POINT m_ptOverlappedImage;
 	POINT m_ptOverlappedImageCursor;

@@ -927,7 +927,8 @@ public:
 				if (i < nImages - 1)
 					m_imgWindow[i].SetScrollBar(m_bHorizontalSplit ? SB_VERT : SB_HORZ);
 				m_imgWindow[i].SetWindowRect(rects[i]);
-				m_imgWindow[i].SetImage(m_buffer.GetImage(i)->getFipImage());
+				m_imgWindow[i].SetImage(m_buffer.GetImage(i)->getFipImage(),
+					[this, i](const RECT& rc) { m_buffer.FillDiffImage(i, Rect<int>(rc.left, rc.top, rc.right, rc.bottom)); });
 				m_imgWindow[i].SetDarkBackgroundEnabled(s_bDarkBackgroundEnabled);
 			}
 
@@ -962,7 +963,8 @@ public:
 				if (i < nImages - 1)
 					m_imgWindow[i].SetScrollBar(m_bHorizontalSplit ? SB_VERT : SB_HORZ);
 				m_imgWindow[i].SetWindowRect(rects[i]);
-				m_imgWindow[i].SetImage(m_buffer.GetImage(i)->getFipImage());
+				m_imgWindow[i].SetImage(m_buffer.GetImage(i)->getFipImage(),
+					[this, i](const RECT& rc) { m_buffer.FillDiffImage(i, Rect<int>(rc.left, rc.top, rc.right, rc.bottom)); });
 				m_imgWindow[i].SetDarkBackgroundEnabled(s_bDarkBackgroundEnabled);
 			}
 
