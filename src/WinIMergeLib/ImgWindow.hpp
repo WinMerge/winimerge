@@ -19,6 +19,7 @@
 #pragma warning(disable: 4819)
 
 #include "FreeImagePlus.h"
+#include "ParallelRows.hpp"
 #include <vector>
 #include <algorithm>
 
@@ -486,7 +487,14 @@ private:
 			RECT rc;
 			GetClientRect(m_hWnd, &rc);
 			HDC hdcMem = CreateCompatibleDC(hdc);
-			HBITMAP hbmMem = CreateCompatibleBitmap(hdc, rc.right - rc.left, rc.bottom - rc.top);
+			BITMAPINFO bmi{};
+			bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+			bmi.bmiHeader.biWidth = rc.right - rc.left;
+			bmi.bmiHeader.biHeight = -(rc.bottom - rc.top); // top-down
+			bmi.bmiHeader.biPlanes = 1;
+			bmi.bmiHeader.biBitCount = 32;
+			void *bits = nullptr;
+			HBITMAP hbmMem = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
 			HDC hOld = static_cast<HDC>(SelectObject(hdcMem, hbmMem));
 			HBRUSH hOldBrush = static_cast<HBRUSH>(SelectObject(hdcMem, static_cast<HGDIOBJ>(CreateSolidBrush(
 				s_bDarkBackgroundEnabled ? RGB(40, 40, 60) : RGB(206, 215, 230)))));
@@ -498,21 +506,10 @@ private:
 				POINT pt = ConvertLPtoDP(0, 0);
 				RECT rcImg = { pt.x, pt.y, pt.x + static_cast<int>(m_fip->getWidth() * m_zoom), pt.y + static_cast<int>(m_fip->getHeight() * m_zoom) };
 
-				if (rcImg.left <= -32767 / 2 || rcImg.right >= 32767 / 2 || rcImg.top <= -32767 / 2 || rcImg.bottom >= 32767 / 2)
+				if (bits && m_fip->getImageType() == FIT_BITMAP && m_fip->getBitsPerPixel() == 32)
 				{
-					fipWinImage fipSubImage;
-					POINT ptTmpLT = ConvertDPtoLP(0, 0);
-					POINT ptTmpRB = ConvertDPtoLP(rc.right + static_cast<int>(1 * m_zoom), static_cast<int>(rc.bottom + 1 * m_zoom));
-					POINT ptSubLT = { (ptTmpLT.x >= 0) ? ptTmpLT.x : 0, (ptTmpLT.y >= 0) ? ptTmpLT.y : 0 };
-					POINT ptSubRB = {
-						ptTmpRB.x < static_cast<int>(m_fip->getWidth()) ? ptTmpRB.x : static_cast<int>(m_fip->getWidth()),
-						ptTmpRB.y < static_cast<int>(m_fip->getHeight()) ? ptTmpRB.y : static_cast<int>(m_fip->getHeight())
-					};
-					POINT ptSubLTDP = ConvertLPtoDP(ptSubLT.x, ptSubLT.y);
-					POINT ptSubRBDP = ConvertLPtoDP(ptSubRB.x, ptSubRB.y);
-					rcImg = { ptSubLTDP.x, ptSubLTDP.y, ptSubRBDP.x, ptSubRBDP.y };
-					m_fip->copySubImage(fipSubImage, ptSubLT.x, ptSubLT.y, ptSubRB.x, ptSubRB.y);
-					fipSubImage.drawEx(hdcMem, rcImg, false, m_useBackColor ? &m_backColor : NULL);
+					GdiFlush(); // the background must be in the bitmap before it is written directly
+					DrawImage32(static_cast<BYTE *>(bits), rc.right - rc.left, rc.bottom - rc.top, rcImg);
 				}
 				else
 				{
@@ -553,6 +550,67 @@ private:
 			DeleteDC(hdcMem);
 		}
 		EndPaint(m_hWnd, &ps);
+	}
+
+	/**
+	 * @brief Draws the 32-bit image at rcImg into a top-down 32-bit bitmap of
+	 * width x height pixels.
+	 *
+	 * Only the pixels that land in the bitmap are read and blended over the
+	 * background, so the time depends on the size of the window, not on that of
+	 * the image.  The result is the same as fipWinImage::drawEx()'s, which
+	 * blends the whole image with FreeImage_Composite() whenever it has changed
+	 * and hands it to StretchDIBits() with COLORONCOLOR: StretchDIBits() takes
+	 * the source pixel under the center of each pixel it draws.
+	 */
+	void DrawImage32(BYTE *bits, int width, int height, const RECT& rcImg) const
+	{
+		const int left = (std::max)(static_cast<int>(rcImg.left), 0);
+		const int right = (std::min)(static_cast<int>(rcImg.right), width);
+		const int top = (std::max)(static_cast<int>(rcImg.top), 0);
+		const int bottom = (std::min)(static_cast<int>(rcImg.bottom), height);
+		if (left >= right || top >= bottom)
+			return;
+		const auto sourcePos = [](int pos, int start, int end, unsigned sourceSize)
+		{
+			return static_cast<unsigned>((2LL * (pos - start) + 1) * sourceSize / (2LL * (end - start)));
+		};
+		std::vector<unsigned> sourceX(right - left);
+		for (int x = left; x < right; ++x)
+			sourceX[x - left] = sourcePos(x, rcImg.left, rcImg.right, m_fip->getWidth());
+
+		ForEachRowBand(bottom - top, static_cast<unsigned long long>(bottom - top) * (right - left),
+			[&](unsigned begin, unsigned end)
+		{
+			for (int y = top + static_cast<int>(begin); y < top + static_cast<int>(end); ++y)
+			{
+				// FreeImage's rows, and with them the checkerboard, start at the bottom
+				const unsigned sy = m_fip->getHeight() - 1 - sourcePos(y, rcImg.top, rcImg.bottom, m_fip->getHeight());
+				const BYTE *source = m_fip->getScanLine(sy);
+				BYTE *dest = bits + (static_cast<size_t>(y) * width + left) * 4;
+				for (unsigned sx : sourceX)
+				{
+					const BYTE *pixel = source + static_cast<size_t>(sx) * 4;
+					const BYTE alpha = pixel[FI_RGBA_ALPHA];
+					if (alpha == 255)
+						memcpy(dest, pixel, 4);
+					else
+					{
+						RGBQUAD back = m_backColor;
+						if (!m_useBackColor)
+							back.rgbBlue = back.rgbGreen = back.rgbRed = (((sy & 8) == 0) != ((sx & 8) == 0)) ? 192 : 255;
+						const auto blend = [alpha](BYTE fore, BYTE back) -> BYTE
+						{
+							return alpha == 0 ? back : static_cast<BYTE>((alpha * fore + (255 - alpha) * back) >> 8);
+						};
+						dest[FI_RGBA_BLUE] = blend(pixel[FI_RGBA_BLUE], back.rgbBlue);
+						dest[FI_RGBA_GREEN] = blend(pixel[FI_RGBA_GREEN], back.rgbGreen);
+						dest[FI_RGBA_RED] = blend(pixel[FI_RGBA_RED], back.rgbRed);
+					}
+					dest += 4;
+				}
+			}
+		});
 	}
 
 	void OnSize(UINT nType, int cx, int cy)
