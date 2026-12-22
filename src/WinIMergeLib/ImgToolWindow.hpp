@@ -179,7 +179,7 @@ private:
 		SendDlgItemMessage(hwnd, IDC_OVERLAY_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Alpha Animation")));
 		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("None")));
 		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Enlarge (Nearest)")));
-		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Enlarge (Lanczos)")));
+		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Enlarge (Matched)")));
 		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Shrink (Matched)")));
 		return TRUE;
 	}

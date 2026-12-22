@@ -2506,7 +2506,7 @@ protected:
 		unsigned height = 0;
 		double scaleX = 1.0;       // width / srcWidth
 		double scaleY = 1.0;       // height / srcHeight
-		int filter = -1;           // IMAGE_SCALING_DOWN_MATCHED: the filter matched for matchedWidth x matchedHeight
+		int filter = -1;           // the filter matched for matchedWidth x matchedHeight
 		unsigned matchedWidth = 0;
 		unsigned matchedHeight = 0;
 	};
@@ -2653,12 +2653,21 @@ protected:
 	 * @brief Resamples a 32-bit image with one of FreeImage's filters. With FILTER_BOX at a
 	 * whole-number factor this is exactly nearest neighbour. FreeImage keeps 8 bits per channel
 	 * between its horizontal and vertical pass, as Pillow and most other resamplers do, which is
-	 * what is wanted when reproducing how a smaller copy was made.
+	 * what is wanted when reproducing how a smaller copy was made. It enlarges vertically first,
+	 * they horizontally, which differs next to hard edges, so an enlargement is done in two steps.
 	 */
 	static bool ResizeImage(const Image& src, Image& dst, unsigned width, unsigned height, FREE_IMAGE_FILTER filter)
 	{
 		FIBITMAP *dib = static_cast<FIBITMAP *>(*const_cast<fipImageEx *>(src.getImage()));
-		FIBITMAP *resized = FreeImage_Rescale(dib, width, height, filter);
+		FIBITMAP *resized;
+		if (width > src.width() && height != src.height())
+		{
+			FIBITMAP *widened = FreeImage_Rescale(dib, width, src.height(), filter);
+			resized = widened ? FreeImage_Rescale(widened, width, height, filter) : nullptr;
+			FreeImage_Unload(widened);
+		}
+		else
+			resized = FreeImage_Rescale(dib, width, height, filter);
 		if (!resized)
 			return false;
 		*dst.getFipImage() = resized;
@@ -2816,25 +2825,35 @@ protected:
 	}
 
 	/**
-	 * @brief Shrinks src to width x height with the filter whose result is closest to ref.
+	 * @brief Resizes src to width x height with the filter whose result is closest to ref.
 	 *
 	 * A smaller copy is usually made by a site or program that resamples with one of the common
 	 * filters (area averaging, bilinear, Mitchell, Catmull-Rom = "bicubic" in Pillow and libvips,
 	 * Lanczos3, also in linear light) or takes single pixels. Shrinking the larger image with the
 	 * same filter reproduces the copy almost exactly, so only real changes (and compression noise)
-	 * remain as differences. When ref has another size (the aspect ratios differ), Catmull-Rom is
-	 * used.
+	 * remain as differences.
+	 *
+	 * Enlarging the smaller image is the same in reverse: when the larger one was only enlarged from
+	 * it with a common filter, hardly any difference remains, which tells it from a real larger
+	 * image. Next to a real one, no filter is clearly closer than Lanczos3, and Lanczos3 leaves the
+	 * fewest differences, so another filter must be clearly closer to be used.
+	 *
+	 * When ref has another size (the aspect ratios differ), Catmull-Rom shrinks and Lanczos3 enlarges.
 	 */
 	static bool ResizeImageMatching(const Image& src, Image& dst, unsigned width, unsigned height, const Image *ref, int& chosen)
 	{
-		chosen = FILTER_CATMULLROM;
+		const bool up = width > src.width() || height > src.height();
+		chosen = up ? FILTER_LANCZOS3 : FILTER_CATMULLROM;
 		if (!ref || ref->width() != width || ref->height() != height)
-			return ResizeImage(src, dst, width, height, FILTER_CATMULLROM);
-		static const int filters[] = { FILTER_BOX, FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3,
+			return ResizeImageWith(src, dst, width, height, chosen);
+		// Lanczos3 comes last: see below
+		static const std::vector<int> enlargers = { FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3 };
+		static const std::vector<int> shrinkers = { FILTER_BOX, FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3,
 			RESAMPLE_AREA, RESAMPLE_POINT_CENTER, RESAMPLE_POINT_CENTER_DOWN, RESAMPLE_POINT_CORNER, RESAMPLE_LINEAR_LIGHT };
-		constexpr size_t count = std::size(filters);
-		Image resized[count];
-		double diff[count];
+		const std::vector<int>& filters = up ? enlargers : shrinkers;
+		const size_t count = filters.size();
+		std::vector<Image> resized(count);
+		std::vector<double> diff(count);
 		const auto tryFilter = [&](size_t i)
 		{
 			diff[i] = ResizeImageWith(src, resized[i], width, height, filters[i]) ? MeanAbsoluteDifference(resized[i], *ref) : DBL_MAX;
@@ -2844,7 +2863,9 @@ protected:
 			tries.push_back(std::async(std::launch::async, tryFilter, i));
 		for (std::future<void>& t : tries)
 			t.get();
-		const size_t best = std::min_element(diff, diff + count) - diff;
+		size_t best = std::min_element(diff.begin(), diff.end()) - diff.begin();
+		if (up && diff[best] > 0.95 * diff.back())
+			best = count - 1;   // Lanczos3
 		if (diff[best] == DBL_MAX)
 			return false;
 		chosen = filters[best];
@@ -2914,16 +2935,18 @@ protected:
 			if (key != scaled.key || scaled.image.width() != tw || scaled.image.height() != th)
 			{
 				bool resized;
-				if (m_imageScalingMode == IMAGE_SCALING_DOWN_MATCHED)
+				if (m_imageScalingMode != IMAGE_SCALING_UP_NEAREST_INTEGER)
 				{
-					// The filter that reproduces the smallest image best describes how the copy was
-					// made, so it is chosen once per size; after an edit of either image, the larger
-					// image is only shrunk again with it.
+					// The filter that reproduces the smallest (or largest) image best describes how
+					// the copy was made, so it is chosen once per size; after an edit of either
+					// image, this one is only resized again with it.
+					const unsigned refWidth = m_imageScalingMode == IMAGE_SCALING_DOWN_MATCHED ? wmin : wmax;
+					const unsigned refHeight = m_imageScalingMode == IMAGE_SCALING_DOWN_MATCHED ? hmin : hmax;
 					if (scaled.filter == -1 || scaled.matchedWidth != tw || scaled.matchedHeight != th)
 					{
 						const Image *ref = nullptr;
 						for (int j = 0; j < m_nImages && !ref; ++j)
-							if (j != i && m_imgOrig32[j].width() == wmin && m_imgOrig32[j].height() == hmin)
+							if (j != i && m_imgOrig32[j].width() == refWidth && m_imgOrig32[j].height() == refHeight)
 								ref = &m_imgOrig32[j];
 						resized = ResizeImageMatching(m_imgOrig32[i], scaled.image, tw, th, ref, scaled.filter);
 						scaled.matchedWidth = tw;
@@ -2933,8 +2956,7 @@ protected:
 						resized = ResizeImageWith(m_imgOrig32[i], scaled.image, tw, th, scaled.filter);
 				}
 				else
-					resized = ResizeImage(m_imgOrig32[i], scaled.image, tw, th,
-						m_imageScalingMode == IMAGE_SCALING_UP_SMOOTH ? FILTER_LANCZOS3 : FILTER_BOX);
+					resized = ResizeImage(m_imgOrig32[i], scaled.image, tw, th, FILTER_BOX);
 				if (!resized)
 				{
 					scaled = ScaledImage();
