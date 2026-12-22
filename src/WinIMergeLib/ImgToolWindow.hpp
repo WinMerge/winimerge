@@ -69,6 +69,7 @@ public:
 		SendDlgItemMessage(m_hWnd, IDC_ZOOM_SLIDER, TBM_SETPOS, TRUE, static_cast<LPARAM>(m_pImgMergeWindow->GetZoom() * 8 - 8));
 		SendDlgItemMessage(m_hWnd, IDC_DIFF_INSERTION_DELETION_DETECTION_MODE, CB_SETCURSEL, m_pImgMergeWindow->GetInsertionDeletionDetectionMode(), 0);
 		SendDlgItemMessage(m_hWnd, IDC_OVERLAY_MODE, CB_SETCURSEL, m_pImgMergeWindow->GetOverlayMode(), 0);
+		SendDlgItemMessage(m_hWnd, IDC_SIZE_MATCHING_MODE, CB_SETCURSEL, m_pImgMergeWindow->GetImageScalingMode(), 0);
 		SendDlgItemMessage(m_hWnd, IDC_PAGE_SPIN, UDM_SETRANGE, 0, MAKELONG(1, m_pImgMergeWindow->GetMaxPageCount()));
 		SendDlgItemMessage(m_hWnd, IDC_PAGE_SPIN, UDM_SETPOS, 0, MAKELONG(m_pImgMergeWindow->GetCurrentMaxPage() + 1, 0));
 
@@ -138,6 +139,7 @@ public:
 			{IDS_DIFF_INSERTION_DELETION_DETECTION, IDC_DIFF_INSERTION_DELETION_DETECTION},
 			{IDS_OVERLAY_GROUP, IDC_OVERLAY_GROUP},
 			{IDS_OVERLAY_ALPHA, IDC_OVERLAY_ALPHA},
+			{IDS_SIZE_MATCHING_GROUP, IDC_SIZE_MATCHING_GROUP},
 			{IDS_ZOOM, IDC_ZOOM},
 			{IDS_PAGE, IDC_PAGE},
 		};
@@ -148,6 +150,7 @@ public:
 		static const StringIdControlId stringIdControlId2[] = {
 			{IDS_DIFF_INSERTION_DELETION_DETECTION_NONE, IDC_DIFF_INSERTION_DELETION_DETECTION_MODE},
 			{IDS_OVERLAY_MODE_NONE, IDC_OVERLAY_MODE},
+			{IDS_SIZE_MATCHING_MODE_NONE, IDC_SIZE_MATCHING_MODE},
 		};
 		for (auto& e: stringIdControlId2)
 		{
@@ -174,6 +177,10 @@ private:
 		SendDlgItemMessage(hwnd, IDC_OVERLAY_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("XOR")));
 		SendDlgItemMessage(hwnd, IDC_OVERLAY_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Alpha Blend")));
 		SendDlgItemMessage(hwnd, IDC_OVERLAY_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Alpha Animation")));
+		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("None")));
+		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Enlarge (Nearest)")));
+		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Enlarge (Lanczos)")));
+		SendDlgItemMessage(hwnd, IDC_SIZE_MATCHING_MODE, CB_ADDSTRING, 0, (LPARAM)(_T("Shrink (Matched)")));
 		return TRUE;
 	}
 
@@ -199,6 +206,10 @@ private:
 		case IDC_OVERLAY_MODE:
 			if (codeNotify == CBN_SELCHANGE)
 				m_pImgMergeWindow->SetOverlayMode(static_cast<IImgMergeWindow::OVERLAY_MODE>(ComboBox_GetCurSel(hwndCtl)));
+			break;
+		case IDC_SIZE_MATCHING_MODE:
+			if (codeNotify == CBN_SELCHANGE)
+				m_pImgMergeWindow->SetImageScalingMode(static_cast<IImgMergeWindow::IMAGE_SCALING_MODE>(ComboBox_GetCurSel(hwndCtl)));
 			break;
 		case IDC_PAGE_EDIT:
 			if (codeNotify == EN_CHANGE)
@@ -284,6 +295,8 @@ private:
 			IDC_OVERLAY_ALPHA,
 			IDC_OVERLAY_ALPHA_SLIDER,
 			IDC_OVERLAY_MODE,
+			IDC_SIZE_MATCHING_GROUP,
+			IDC_SIZE_MATCHING_MODE,
 			IDC_ZOOM,
 			IDC_ZOOM_SLIDER,
 			IDC_PAGE,
