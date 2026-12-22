@@ -2494,6 +2494,7 @@ protected:
 	static constexpr int RESAMPLE_POINT_CENTER = -3;
 	static constexpr int RESAMPLE_POINT_CORNER = -4;
 	static constexpr int RESAMPLE_LINEAR_LIGHT = -5;
+	static constexpr int RESAMPLE_POINT_CENTER_DOWN = -6;
 
 	struct ScaledImage
 	{
@@ -2720,17 +2721,20 @@ protected:
 
 	/**
 	 * @brief Shrinks a 32-bit image by taking one source pixel for each destination pixel, without any
-	 * averaging: the one under the destination pixel's center (Pillow's NEAREST and most programs) or
-	 * under its top left corner (OpenCV's INTER_NEAREST).
+	 * averaging: the one under the destination pixel's center or under its top left corner (OpenCV's
+	 * INTER_NEAREST). Where the center lies between two source pixels, as in both directions at 1:2,
+	 * Pillow's NEAREST takes the right or lower one and ImageMagick's -sample the left or upper one
+	 * (RESAMPLE_POINT_CENTER_DOWN).
 	 */
-	static bool ResizeImagePoint(const Image& src, Image& dst, unsigned width, unsigned height, bool center)
+	static bool ResizeImagePoint(const Image& src, Image& dst, unsigned width, unsigned height, int filter)
 	{
 		const std::uint64_t sw = src.width(), sh = src.height();
 		if (width == 0 || height == 0 || sw == 0 || sh == 0)
 			return false;
-		const auto sourcePos = [center](unsigned pos, std::uint64_t srcSize, unsigned dstSize)
+		const auto sourcePos = [filter](unsigned pos, std::uint64_t srcSize, unsigned dstSize)
 		{
-			return static_cast<unsigned>((2ULL * pos + (center ? 1 : 0)) * srcSize / (2ULL * dstSize));
+			const std::uint64_t twicePos = 2ULL * pos + (filter == RESAMPLE_POINT_CORNER ? 0 : 1);
+			return static_cast<unsigned>((twicePos * srcSize - (filter == RESAMPLE_POINT_CENTER_DOWN ? 1 : 0)) / (2ULL * dstSize));
 		};
 		dst.setSize(width, height);
 		for (unsigned y = 0; y < height; ++y)
@@ -2816,9 +2820,10 @@ protected:
 	 *
 	 * A smaller copy is usually made by a site or program that resamples with one of the common
 	 * filters (area averaging, bilinear, Mitchell, Catmull-Rom = "bicubic" in Pillow and libvips,
-	 * Lanczos3, also in linear light) or takes single pixels. Shrinking the larger image with the same filter reproduces the copy almost
-	 * exactly, so only real changes (and compression noise) remain as differences. When ref has
-	 * another size (the aspect ratios differ), Catmull-Rom is used.
+	 * Lanczos3, also in linear light) or takes single pixels. Shrinking the larger image with the
+	 * same filter reproduces the copy almost exactly, so only real changes (and compression noise)
+	 * remain as differences. When ref has another size (the aspect ratios differ), Catmull-Rom is
+	 * used.
 	 */
 	static bool ResizeImageMatching(const Image& src, Image& dst, unsigned width, unsigned height, const Image *ref, int& chosen)
 	{
@@ -2826,7 +2831,7 @@ protected:
 		if (!ref || ref->width() != width || ref->height() != height)
 			return ResizeImage(src, dst, width, height, FILTER_CATMULLROM);
 		static const int filters[] = { FILTER_BOX, FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3,
-			RESAMPLE_AREA, RESAMPLE_POINT_CENTER, RESAMPLE_POINT_CORNER, RESAMPLE_LINEAR_LIGHT };
+			RESAMPLE_AREA, RESAMPLE_POINT_CENTER, RESAMPLE_POINT_CENTER_DOWN, RESAMPLE_POINT_CORNER, RESAMPLE_LINEAR_LIGHT };
 		constexpr size_t count = std::size(filters);
 		Image resized[count];
 		double diff[count];
@@ -2857,8 +2862,9 @@ protected:
 		case RESAMPLE_AREA:
 			return ResizeImageArea(src, dst, width, height);
 		case RESAMPLE_POINT_CENTER:
+		case RESAMPLE_POINT_CENTER_DOWN:
 		case RESAMPLE_POINT_CORNER:
-			return ResizeImagePoint(src, dst, width, height, filter == RESAMPLE_POINT_CENTER);
+			return ResizeImagePoint(src, dst, width, height, filter);
 		case RESAMPLE_LINEAR_LIGHT:
 			return ResizeImageLinearLight(src, dst, width, height);
 		default:
