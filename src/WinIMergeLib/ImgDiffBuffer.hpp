@@ -1268,7 +1268,7 @@ public:
 	{
 		if (pane < 0 || pane >= m_nImages)
 			return -1;
-		if (m_angle[pane] == 0.f || m_angle[pane] == 180.f)
+		if (m_temporarilyTransformed || m_angle[pane] == 0.f || m_angle[pane] == 180.f)
 			return m_imgOrig32[pane].width();
 		else
 			return m_imgOrig32[pane].height();
@@ -1278,7 +1278,7 @@ public:
 	{
 		if (pane < 0 || pane >= m_nImages)
 			return -1;
-		if (m_angle[pane] == 0.f || m_angle[pane] == 180.f)
+		if (m_temporarilyTransformed || m_angle[pane] == 0.f || m_angle[pane] == 180.f)
 			return m_imgOrig32[pane].height();
 		else
 			return m_imgOrig32[pane].width();
