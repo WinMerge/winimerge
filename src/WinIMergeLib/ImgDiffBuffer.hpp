@@ -27,6 +27,8 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <memory>
+#include <new>
 #include <chrono>
 #include <cmath>
 #include <cassert>
@@ -1711,17 +1713,40 @@ protected:
 		m_diffInfos.clear();
 	}
 
+	/**
+	 * @brief Gives the diff images the size of the canvas.  They hold no
+	 * particular pixels until RefreshImages() has written them.
+	 *
+	 * Moving an image outward changes the canvas size at every step.
+	 * Image::setSize() would allocate and clear all of the pixels each time,
+	 * so the diff images lie over memory that is kept between sizes, with some
+	 * to spare.
+	 */
 	void InitializeDiffImages()
 	{
 		Size<unsigned> size = GetMaxWidthHeight();
+		const size_t bytes = static_cast<size_t>(size.cx) * size.cy * 4;
 		for (int i = 0; i < m_nImages; ++i)
 		{
-			// An image of the canvas size is kept rather than allocated and
-			// cleared again, since CopyPreprocessedRowsToDiffImage() writes
-			// all of its pixels.  Marking it modified, as setSize() does,
-			// makes the panes rebuild their display copy of it.
+			fipImageEx& image = *m_imgDiff[i].getFipImage();
 			if (m_imgDiff[i].width() == size.cx && m_imgDiff[i].height() == size.cy && m_imgDiff[i].depth() == 32)
-				m_imgDiff[i].getFipImage()->setModified(true);
+			{
+				image.setModified(true); // as setSize() does
+				continue;
+			}
+			DiffImageMemory& memory = m_imgDiffMemory[i];
+			if (memory.size < bytes || memory.size / 2 > bytes)
+			{
+				image.clear();
+				memory.size = bytes + bytes / 8;
+				memory.pixels.reset(new (std::nothrow) unsigned char[memory.size]);
+				if (!memory.pixels)
+					memory.size = 0;
+			}
+			FIBITMAP *dib = memory.pixels ? FreeImage_ConvertFromRawBitsEx(FALSE, memory.pixels.get(), FIT_BITMAP,
+				size.cx, size.cy, size.cx * 4, 32, FI_RGBA_RED_MASK, FI_RGBA_GREEN_MASK, FI_RGBA_BLUE_MASK) : nullptr;
+			if (dib)
+				image = dib;
 			else
 				m_imgDiff[i].setSize(size.cx, size.cy);
 		}
@@ -2467,6 +2492,12 @@ protected:
 	Image m_imgOrig[3];
 	Image m_imgOrig32[3];
 	Image m_imgPreprocessed[3];
+	struct DiffImageMemory
+	{
+		std::unique_ptr<unsigned char[]> pixels;
+		size_t size = 0;
+	};
+	DiffImageMemory m_imgDiffMemory[3]; // what m_imgDiff's pixels lie in, so declared before it
 	Image m_imgDiff[3];
 	Image m_imgDiffMap;
 	ImgConverter m_imgConverter[3];
