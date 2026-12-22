@@ -20,6 +20,7 @@
 #include "image.hpp"
 #include "ImgConverter.hpp"
 #include "Diff.hpp"
+#include "ParallelRows.hpp"
 #include <string>
 #include <algorithm>
 #include <cstdio>
@@ -1168,46 +1169,37 @@ public:
 		if (m_nImages <= 1)
 			return;
 		InitializeDiffImages();
-		for (int i = 0; i < m_nImages; ++i)
-			CopyPreprocessedImageToDiffImage(i);
-		void (CImgDiffBuffer::*func)(int src, int dst) = NULL;
-		if (m_overlayMode == OVERLAY_ALPHABLEND || m_overlayMode == OVERLAY_ALPHABLEND_ANIM)
-			func = &CImgDiffBuffer::AlphaBlendImages2;
-		else if (m_overlayMode == OVERLAY_XOR)
-			func = &CImgDiffBuffer::XorImages2;
-		if (func)
-		{
-			if (m_nImages == 2)
-			{
-				(this->*func)(1, 0);
-				(this->*func)(0, 1);
-			}
-			else if (m_nImages == 3)
-			{
-				(this->*func)(1, 0);
-				(this->*func)(0, 1);
-				(this->*func)(2, 1);
-				(this->*func)(1, 2);
-			}
-		}
-		if (m_showDifferences)
-		{
-			bool showDiff = true;
-			if (m_blinkDifferences)
-			{
-				auto now = std::chrono::system_clock::now();
-				auto tse = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
-				if ((tse.count() % m_blinkInterval) < m_blinkInterval / 2)
-				{
-					showDiff = false;
-				}
 
-			}
-			if (showDiff)
+		// The images blended over each pane's own
+		static const std::vector<int> overlaySources2[] = { { 1 }, { 0 } };
+		static const std::vector<int> overlaySources3[] = { { 1 }, { 0, 2 }, { 1 } };
+		const std::vector<int> *overlaySources = (m_nImages == 2) ? overlaySources2 : overlaySources3;
+		const double overlayAlpha = GetCurrentOverlayAlpha();
+		const bool markDiffs = m_showDifferences && !IsBlinkedOff();
+		const BlendTable blend = MakeBlendTable(m_diffColor);
+		const BlendTable blendSel = MakeBlendTable(m_selDiffColor);
+		for (int pane = 0; pane < m_nImages; ++pane)
+		{
+			// Every step of a band before the next band, while its rows are
+			// still in the cache: on a large canvas the steps themselves
+			// take less time than going to memory for the pixels.
+			const unsigned h = m_imgDiff[pane].height();
+			ForEachRowBand((h + m_diffBlockSize - 1) / m_diffBlockSize, static_cast<unsigned long long>(m_imgDiff[pane].width()) * h,
+				[&](unsigned blockBegin, unsigned blockEnd)
 			{
-				for (int i = 0; i < m_nImages; ++i)
-					MarkDiff(i, m_diff);
-			}
+				const unsigned begin = blockBegin * m_diffBlockSize;
+				const unsigned end = (std::min)(blockEnd * m_diffBlockSize, h);
+				CopyPreprocessedRowsToDiffImage(pane, begin, end);
+				for (int src : overlaySources[pane])
+				{
+					if (m_overlayMode == OVERLAY_ALPHABLEND || m_overlayMode == OVERLAY_ALPHABLEND_ANIM)
+						AlphaBlendRows(src, pane, overlayAlpha, begin, end);
+					else if (m_overlayMode == OVERLAY_XOR)
+						XorRows(src, pane, begin, end);
+				}
+				if (markDiffs)
+					MarkDiffRows(pane, m_diff, blend, blendSel, blockBegin, blockEnd);
+			});
 		}
 		m_wipePosition_old = INT_MAX;
 		if (m_wipeMode != WIPE_NONE)
@@ -1215,6 +1207,33 @@ public:
 			WipeEffect();
 		}
 		UpdateDiffTransparencyCache();
+	}
+
+	// Whether blinking differences are in the half of their period in which they are not marked
+	bool IsBlinkedOff() const
+	{
+		if (!m_blinkDifferences)
+			return false;
+		auto now = std::chrono::system_clock::now();
+		auto tse = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+		return (tse.count() % m_blinkInterval) < m_blinkInterval / 2;
+	}
+
+	double GetCurrentOverlayAlpha() const
+	{
+		if (m_overlayMode != OVERLAY_ALPHABLEND_ANIM)
+			return m_overlayAlpha;
+		auto now = std::chrono::system_clock::now();
+		auto tse = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
+		double t = static_cast<double>(tse.count() % m_overlayAnimationInterval);
+		if (t < m_overlayAnimationInterval * 2 / 10)
+			return t / (m_overlayAnimationInterval * 2 / 10);
+		if (t < m_overlayAnimationInterval * 5 / 10)
+			return 1.0;
+		if (t < m_overlayAnimationInterval * 7 / 10)
+			return ((m_overlayAnimationInterval * 2 / 10) - (t - (m_overlayAnimationInterval * 5 / 10)))
+			       / (m_overlayAnimationInterval * 2 / 10);
+		return 0.0;
 	}
 
 	void UpdateDiffTransparencyCache()
@@ -1698,7 +1717,7 @@ protected:
 		for (int i = 0; i < m_nImages; ++i)
 		{
 			// An image of the canvas size is kept rather than allocated and
-			// cleared again, since CopyPreprocessedImageToDiffImage() writes
+			// cleared again, since CopyPreprocessedRowsToDiffImage() writes
 			// all of its pixels.  Marking it modified, as setSize() does,
 			// makes the panes rebuild their display copy of it.
 			if (m_imgDiff[i].width() == size.cx && m_imgDiff[i].height() == size.cy && m_imgDiff[i].depth() == 32)
@@ -1709,6 +1728,13 @@ protected:
 	}
 
 	void CompareImages2(int pane1, int pane2, DiffBlocks& diff)
+	{
+		ForEachRowBand(static_cast<unsigned>(diff.height()),
+			static_cast<unsigned long long>(diff.width()) * diff.height() * m_diffBlockSize * m_diffBlockSize,
+			[&](unsigned begin, unsigned end) { CompareBlockRows(pane1, pane2, diff, begin, end); });
+	}
+
+	void CompareBlockRows(int pane1, int pane2, DiffBlocks& diff, unsigned begin, unsigned end)
 	{
 		unsigned x1min = m_imgPreprocessed[pane1].width()  > 0 ? m_offset[pane1].x : -1;
 		unsigned y1min = m_imgPreprocessed[pane1].height() > 0 ? m_offset[pane1].y : -1;
@@ -1722,7 +1748,7 @@ protected:
 		const unsigned wmax = (std::max)(x1max + 1, x2max + 1);
 		const unsigned hmax = (std::max)(y1max + 1, y2max + 1);
 
-		for (unsigned by = 0; by < diff.height(); ++by)
+		for (unsigned by = begin; by < end; ++by)
 		{
 			unsigned bsy = (hmax - by * m_diffBlockSize) >= m_diffBlockSize ? m_diffBlockSize : (hmax - by * m_diffBlockSize); 
 			for (unsigned i = 0; i < bsy; ++i)
@@ -1959,18 +1985,17 @@ protected:
 		return table;
 	}
 
-	void MarkDiff(int pane, const DiffBlocks& diff)
+	// Marks the differences in the block rows [begin, end).
+	void MarkDiffRows(int pane, const DiffBlocks& diff, const BlendTable& blend, const BlendTable& blendSel, unsigned begin, unsigned end)
 	{
 		const unsigned w = m_imgDiff[pane].width();
 		const unsigned h = m_imgDiff[pane].height();
-		const BlendTable blend = MakeBlendTable(m_diffColor);
-		const BlendTable blendSel = MakeBlendTable(m_selDiffColor);
 		enum { UNMARKED, MARKED, SELECTED };
 		std::vector<unsigned char> blockMarks(diff.width());
 
 		// A block row at a time, then a pixel row at a time across it: one
 		// scanline lookup per row, and the pixels in memory order.
-		for (unsigned by = 0; by < diff.height(); ++by)
+		for (unsigned by = begin; by < (std::min)(end, static_cast<unsigned>(diff.height())); ++by)
 		{
 			bool anyMarked = false;
 			for (unsigned bx = 0; bx < diff.width(); ++bx)
@@ -2115,17 +2140,17 @@ protected:
 		m_wipePosition_old = m_wipePosition;
 	}
 
-	// Writes every pixel of the canvas: the image at its offset, and around
-	// it zero, whose alpha of 0 marks the pixels no image covers.
-	void CopyPreprocessedImageToDiffImage(int dst)
+	// Writes every pixel of the canvas rows [begin, end): the image at its
+	// offset, and around it zero, whose alpha of 0 marks the pixels no image
+	// covers.
+	void CopyPreprocessedRowsToDiffImage(int dst, unsigned begin, unsigned end)
 	{
 		const unsigned w = m_imgPreprocessed[dst].width();
 		const unsigned h = m_imgPreprocessed[dst].height();
 		const unsigned canvasWidth = m_imgDiff[dst].width();
-		const unsigned canvasHeight = m_imgDiff[dst].height();
 		const unsigned offset_x = m_offset[dst].x;
 		const unsigned offset_y = m_offset[dst].y;
-		for (unsigned y = 0; y < canvasHeight; ++y)
+		for (unsigned y = begin; y < end; ++y)
 		{
 			unsigned char *scanline_dst = m_imgDiff[dst].scanLine(y);
 			if (w == 0 || y < offset_y || y >= offset_y + h)
@@ -2139,15 +2164,16 @@ protected:
 		}
 	}
 
-	void XorImages2(int src, int dst)
+	void XorRows(int src, int dst, unsigned begin, unsigned end)
 	{
-		unsigned w = m_imgPreprocessed[src].width();
-		unsigned h = m_imgPreprocessed[src].height();
-		unsigned offset_x = m_offset[src].x;
-		for (unsigned y = 0; y < h; ++y)
+		const unsigned w = m_imgPreprocessed[src].width();
+		const unsigned offset_x = m_offset[src].x;
+		const unsigned offset_y = m_offset[src].y;
+		end = (std::min)(end, offset_y + m_imgPreprocessed[src].height());
+		for (unsigned y = (std::max)(begin, offset_y); y < end; ++y)
 		{
-			const unsigned char *scanline_src = m_imgPreprocessed[src].scanLine(y);
-			unsigned char *scanline_dst = m_imgDiff[dst].scanLine(y + m_offset[src].y);
+			const unsigned char *scanline_src = m_imgPreprocessed[src].scanLine(y - offset_y);
+			unsigned char *scanline_dst = m_imgDiff[dst].scanLine(y);
 			for (unsigned x = 0; x < w; ++x)
 			{
 				scanline_dst[(x + offset_x) * 4 + 0] ^= scanline_src[x * 4 + 0];
@@ -2157,31 +2183,16 @@ protected:
 		}	
 	}
 
-	void AlphaBlendImages2(int src, int dst)
+	void AlphaBlendRows(int src, int dst, double overlayAlpha, unsigned begin, unsigned end)
 	{
-		unsigned w = m_imgPreprocessed[src].width();
-		unsigned h = m_imgPreprocessed[src].height();
-		unsigned offset_x = m_offset[src].x;
-		double overlayAlpha = m_overlayAlpha;
-		if (m_overlayMode == OVERLAY_ALPHABLEND_ANIM)
+		const unsigned w = m_imgPreprocessed[src].width();
+		const unsigned offset_x = m_offset[src].x;
+		const unsigned offset_y = m_offset[src].y;
+		end = (std::min)(end, offset_y + m_imgPreprocessed[src].height());
+		for (unsigned y = (std::max)(begin, offset_y); y < end; ++y)
 		{
-			auto now = std::chrono::system_clock::now();
-			auto tse = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
-			double t = static_cast<double>(tse.count() % m_overlayAnimationInterval);
-			if (t < m_overlayAnimationInterval * 2 / 10)
-				overlayAlpha = t / (m_overlayAnimationInterval * 2 / 10);
-			else if (t < m_overlayAnimationInterval * 5 / 10)
-				overlayAlpha = 1.0;
-			else if (t < m_overlayAnimationInterval * 7 / 10)
-				overlayAlpha = ((m_overlayAnimationInterval * 2 / 10) - (t - (m_overlayAnimationInterval * 5 / 10)))
-				              / (m_overlayAnimationInterval * 2 / 10);
-			else
-				overlayAlpha = 0.0;
-		}
-		for (unsigned y = 0; y < h; ++y)
-		{
-			const unsigned char *scanline_src = m_imgPreprocessed[src].scanLine(y);
-			unsigned char *scanline_dst = m_imgDiff[dst].scanLine(y + m_offset[src].y);
+			const unsigned char *scanline_src = m_imgPreprocessed[src].scanLine(y - offset_y);
+			unsigned char *scanline_dst = m_imgDiff[dst].scanLine(y);
 			for (unsigned x = 0; x < w; ++x)
 			{
 				scanline_dst[(x + offset_x) * 4 + 0] = static_cast<unsigned char>(scanline_dst[(x + offset_x) * 4 + 0] * (1 - overlayAlpha) + scanline_src[x * 4 + 0] * overlayAlpha);
