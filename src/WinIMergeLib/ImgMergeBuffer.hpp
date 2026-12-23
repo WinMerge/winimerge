@@ -18,6 +18,7 @@
 #pragma once
 
 #include "ImgDiffBuffer.hpp"
+#include <climits>
 
 struct UndoRecord
 {
@@ -228,7 +229,7 @@ public:
 
 		{
 			TemporaryTransformation tmp(*this);
-			CopyDiffInternal(diffIndex, srcPane, dstPane);
+			CopyDiffsInternal({ { diffIndex, srcPane } }, dstPane);
 		}
 
 		Image *newbitmap = new Image(m_imgOrig32[dstPane]);
@@ -251,8 +252,10 @@ public:
 
 		{
 			TemporaryTransformation tmp(*this);
+			std::vector<DiffCopy> copies;
 			for (int diffIndex = 0; diffIndex < m_diffCount; ++diffIndex)
-				CopyDiffInternal(diffIndex, srcPane, dstPane);
+				copies.push_back({ diffIndex, srcPane });
+			CopyDiffsInternal(copies, dstPane);
 		}
 
 		Image *newbitmap = new Image(m_imgOrig32[dstPane]);
@@ -271,6 +274,7 @@ public:
 		int nMerged = 0;
 		{
 			TemporaryTransformation tmp(*this);
+			std::vector<DiffCopy> copies;
 			for (int diffIndex = 0; diffIndex < m_diffCount; ++diffIndex)
 			{
 				int srcPane;
@@ -301,10 +305,11 @@ public:
 
 				if (srcPane >= 0)
 				{
-					CopyDiffInternal(diffIndex, srcPane, dstPane);
+					copies.push_back({ diffIndex, srcPane });
 					++nMerged;
 				}
 			}
+			CopyDiffsInternal(copies, dstPane);
 		}
 
 		Image *newbitmap = new Image(m_imgOrig32[dstPane]);
@@ -583,32 +588,46 @@ protected:
 				image.scanLine(i - y) + (left - x) * 4, (right - left) * 4);
 	}
 
-	void CopyDiffInternal(int diffIndex, int srcPane, int dstPane)
+	struct DiffCopy
+	{
+		int diffIndex;
+		int srcPane;
+	};
+
+	void CopyDiffsInternal(const std::vector<DiffCopy>& copies, int dstPane)
 	{
 		assert(m_temporarilyTransformed);
-		if (srcPane < 0 || srcPane >= m_nImages)
-			return;
-		if (dstPane < 0 || dstPane >= m_nImages)
-			return;
-		if (diffIndex < 0 || diffIndex >= m_diffCount)
-			return;
-		if (m_bRO[dstPane])
-			return;
+		const bool aligned = std::all_of(std::begin(m_offset), std::end(m_offset), [](auto& pt) { return pt.x == 0 && pt.y == 0; });
+		// The positions of all differences refer to the destination image as it was when it was compared,
+		// so it is enlarged once for all of them, and lines are inserted or deleted after the last pixel is copied.
+		ExtendImage(copies, dstPane);
+		for (const auto& copy : copies)
+			CopyDiffPixels(copy.diffIndex, copy.srcPane, dstPane);
+		if (aligned)
+			InsertOrDeleteLines(copies, dstPane);
+	}
 
-		Image imgTemp;
-		const Rect<int>& rc = m_diffInfos[diffIndex].rc;
-		unsigned xmin = rc.left   * m_diffBlockSize;
-		if (xmin < m_offset[srcPane].x)
-			xmin = m_offset[srcPane].x;
-		unsigned ymin = rc.top    * m_diffBlockSize;
-		if (ymin < m_offset[srcPane].y)
-			ymin = m_offset[srcPane].y;
-		unsigned xmax = rc.right  * m_diffBlockSize - 1;
-		if (xmax >= m_imgPreprocessed[srcPane].width()  + m_offset[srcPane].x)
-			xmax = m_imgPreprocessed[srcPane].width()  + m_offset[srcPane].x - 1;
-		unsigned ymax = rc.bottom * m_diffBlockSize - 1;
-		if (ymax >= m_imgPreprocessed[srcPane].height() + m_offset[srcPane].y)
-			ymax = m_imgPreprocessed[srcPane].height() + m_offset[srcPane].y - 1;
+	/// Enlarges the destination image so that it holds all of the differences to be copied into it
+	void ExtendImage(const std::vector<DiffCopy>& copies, int dstPane)
+	{
+		unsigned xmin = UINT_MAX, ymin = UINT_MAX, xmax = 0, ymax = 0;
+		for (const auto& copy : copies)
+		{
+			const int srcPane = copy.srcPane;
+			const Rect<int>& rc = m_diffInfos[copy.diffIndex].rc;
+			const unsigned left   = (std::max)(rc.left   * m_diffBlockSize, m_offset[srcPane].x);
+			const unsigned top    = (std::max)(rc.top    * m_diffBlockSize, m_offset[srcPane].y);
+			const unsigned right  = (std::min)(rc.right  * m_diffBlockSize, m_imgPreprocessed[srcPane].width()  + m_offset[srcPane].x);
+			const unsigned bottom = (std::min)(rc.bottom * m_diffBlockSize, m_imgPreprocessed[srcPane].height() + m_offset[srcPane].y);
+			if (left >= right || top >= bottom)
+				continue;
+			xmin = (std::min)(xmin, left);
+			ymin = (std::min)(ymin, top);
+			xmax = (std::max)(xmax, right - 1);
+			ymax = (std::max)(ymax, bottom - 1);
+		}
+		if (xmin > xmax || ymin > ymax)
+			return;
 		unsigned dsx = 0, dsy = 0, ox = 0, oy = 0;
 		if (xmin < m_offset[dstPane].x)
 			ox = m_offset[dstPane].x - xmin, dsx += ox;
@@ -620,12 +639,17 @@ protected:
 			dsy += ymax - (m_imgPreprocessed[dstPane].height() + m_offset[dstPane].y - 1);
 		if (dsx > 0 || dsy > 0)
 		{
-			imgTemp = m_imgOrig32[dstPane];
+			Image imgTemp = m_imgOrig32[dstPane];
 			m_imgOrig32[dstPane].setSize(m_imgOrig32[dstPane].width() + dsx, m_imgOrig32[dstPane].height() + dsy);
 			m_imgOrig32[dstPane].pasteSubImage(imgTemp, ox, oy);
 			m_offset[dstPane].x -= ox;
 			m_offset[dstPane].y -= oy;
 		}
+	}
+
+	void CopyDiffPixels(int diffIndex, int srcPane, int dstPane)
+	{
+		const Rect<int>& rc = m_diffInfos[diffIndex].rc;
 
 		for (unsigned y = rc.top * m_diffBlockSize; y < rc.bottom * m_diffBlockSize; y += m_diffBlockSize)
 		{
@@ -671,56 +695,70 @@ protected:
 				}
 			}
 		}
+	}
 
-		if (!std::all_of(std::begin(m_offset), std::end(m_offset), [](auto& pt) { return pt.x == 0 && pt.y == 0; }))
+	/// Gives the destination image the lines (rows or columns) of the source image in each group of lines
+	/// that differs, where the copied differences cover the whole group
+	void InsertOrDeleteLines(const std::vector<DiffCopy>& copies, int dstPane)
+	{
+		if (m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_NONE)
 			return;
-
-		// insert or delete lines
-		if (m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_VERTICAL)
+		const bool vertical = m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_VERTICAL;
+		Image& imgDst = m_imgOrig32[dstPane];
+		// from the last group to the first, so that the positions of the groups still to come stay valid
+		for (auto it = m_lineDiffInfos.crbegin(); it != m_lineDiffInfos.crend(); ++it)
 		{
-			for (auto it = m_lineDiffInfos.crbegin(); it != m_lineDiffInfos.crend(); ++it)
+			// several differences can lie in the same lines, side by side or one below the other
+			int srcPane = -1;
+			int begin = INT_MAX;
+			int end = 0;
+			for (const auto& copy : copies)
 			{
-				if (static_cast<int>(rc.top * m_diffBlockSize) <= it->dbegin &&
-				    it->dend[srcPane] < static_cast<int>(rc.bottom * m_diffBlockSize))
+				const Rect<int>& rc = m_diffInfos[copy.diffIndex].rc;
+				const int rcBegin = (vertical ? rc.top : rc.left) * static_cast<int>(m_diffBlockSize);
+				const int rcEnd = (vertical ? rc.bottom : rc.right) * static_cast<int>(m_diffBlockSize);
+				if (rcBegin > it->dendmax || rcEnd <= it->dbegin)
+					continue;
+				if (srcPane == -1)
+					srcPane = copy.srcPane;
+				if (srcPane == copy.srcPane)
 				{
-					int dh = it->dend[srcPane] - it->dend[dstPane];
-					if (dh > 0)
-					{
-						InsertRows(dstPane, it->end[dstPane] + 1, dh);
-						for (int i = 0; i < it->end[srcPane] + 1 - it->begin[srcPane]; ++i)
-							memcpy(m_imgOrig32[dstPane].scanLine(it->begin[dstPane] + i),
-							       m_imgOrig32[srcPane].scanLine(it->begin[srcPane] + i),
-							       m_imgOrig32[dstPane].width() * 4);
-					}
-					else if (dh < 0)
-					{
-						DeleteRows(dstPane, it->end[dstPane] + 1 + dh, -dh);
-					}
+					begin = (std::min)(begin, rcBegin);
+					end = (std::max)(end, rcEnd);
 				}
 			}
-		}
-		else if (m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_HORIZONTAL)
-		{
-			for (auto it = m_lineDiffInfos.crbegin(); it != m_lineDiffInfos.crend(); ++it)
+			if (srcPane == -1 || begin > it->dbegin || end <= it->dend[srcPane])
+				continue;
+
+			const Image& imgSrc = m_imgOrig32[srcPane];
+			const int lines = it->end[srcPane] + 1 - it->begin[srcPane];
+			const int d = it->dend[srcPane] - it->dend[dstPane];
+			if (vertical)
 			{
-				if (static_cast<int>(rc.left * m_diffBlockSize) <= it->dbegin &&
-				    it->dend[srcPane] < static_cast<int>(rc.right * m_diffBlockSize))
+				if (d > 0)
 				{
-					int dw = it->dend[srcPane] - it->dend[dstPane];
-					if (dw > 0)
-					{
-						InsertColumns(dstPane, it->end[dstPane] + 1, dw);
-						for (unsigned y = 0; y < m_imgOrig32[srcPane].height(); ++y)
-						{
-							memcpy(m_imgOrig32[dstPane].scanLine(y) + it->begin[dstPane] * 4,
-								   m_imgOrig32[srcPane].scanLine(y) + it->begin[srcPane] * 4,
-								   (it->end[srcPane] + 1 - it->begin[srcPane]) * 4);
-						}
-					}
-					else if (dw < 0)
-					{
-						DeleteColumns(dstPane, it->end[dstPane] + 1 + dw, -dw);
-					}
+					InsertRows(dstPane, it->end[dstPane] + 1, d);
+					const unsigned width = (std::min)(imgSrc.width(), imgDst.width());
+					for (int i = 0; i < lines; ++i)
+						memcpy(imgDst.scanLine(it->begin[dstPane] + i), imgSrc.scanLine(it->begin[srcPane] + i), width * 4);
+				}
+				else if (d < 0)
+				{
+					DeleteRows(dstPane, it->end[dstPane] + 1 + d, -d);
+				}
+			}
+			else
+			{
+				if (d > 0)
+				{
+					InsertColumns(dstPane, it->end[dstPane] + 1, d);
+					const unsigned height = (std::min)(imgSrc.height(), imgDst.height());
+					for (unsigned y = 0; y < height; ++y)
+						memcpy(imgDst.scanLine(y) + it->begin[dstPane] * 4, imgSrc.scanLine(y) + it->begin[srcPane] * 4, lines * 4);
+				}
+				else if (d < 0)
+				{
+					DeleteColumns(dstPane, it->end[dstPane] + 1 + d, -d);
 				}
 			}
 		}

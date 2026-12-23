@@ -1268,7 +1268,7 @@ public:
 	{
 		if (pane < 0 || pane >= m_nImages)
 			return -1;
-		if (m_angle[pane] == 0.f || m_angle[pane] == 180.f)
+		if (m_temporarilyTransformed || m_angle[pane] == 0.f || m_angle[pane] == 180.f)
 			return m_imgOrig32[pane].width();
 		else
 			return m_imgOrig32[pane].height();
@@ -1278,7 +1278,7 @@ public:
 	{
 		if (pane < 0 || pane >= m_nImages)
 			return -1;
-		if (m_angle[pane] == 0.f || m_angle[pane] == 180.f)
+		if (m_temporarilyTransformed || m_angle[pane] == 0.f || m_angle[pane] == 180.f)
 			return m_imgOrig32[pane].height();
 		else
 			return m_imgOrig32[pane].width();
@@ -2306,6 +2306,8 @@ protected:
 
 	void PreprocessImages()
 	{
+		// the images whose lines are compared: with horizontal detection, transposed ones
+		const Image *lineImages = m_imgOrig32;
 		auto compfunc02 = [&](const LineDiffInfo & wd3) {
 			unsigned wlen0 = wd3.end[0] + 1 - wd3.begin[0];
 			unsigned wlen2 = wd3.end[2] + 1 - wd3.begin[2];
@@ -2314,7 +2316,7 @@ protected:
 			for (unsigned i = 0; i < wlen0; ++i)
 			{
 				if (!alineEquals(
-					m_imgOrig32[0], m_imgOrig32[2],
+					lineImages[0], lineImages[2],
 					wd3.begin[0] + i, wd3.begin[2] + i,
 					m_colorDistanceThreshold))
 					return false;
@@ -2346,6 +2348,7 @@ protected:
 			Image imgTransposed[3] = { m_imgOrig32[0], m_imgOrig32[1], m_imgOrig32[2] };
 			for (int pane = 0; pane < m_nImages; ++pane)
 				imgTransposed[pane].rotate(-90);
+			lineImages = imgTransposed;
 			if (m_nImages == 2)
 				m_lineDiffInfos = MakeLineDiff(imgTransposed[0], imgTransposed[1]);
 			else
