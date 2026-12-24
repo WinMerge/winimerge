@@ -423,6 +423,8 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="ArtCnn.hpp" />
+    <ClInclude Include="ArtCnnWeights.hpp" />
     <ClInclude Include="ImgConverter.hpp" />
     <ClInclude Include="ImgDiffBuffer.hpp" />
     <ClInclude Include="ImgMergeBuffer.hpp" />
