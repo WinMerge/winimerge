@@ -48,6 +48,9 @@
     <ClInclude Include="Ocr.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ParallelRows.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="Diff.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
