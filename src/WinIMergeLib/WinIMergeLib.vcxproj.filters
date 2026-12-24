@@ -30,6 +30,12 @@
     <ClInclude Include="ImgWindow.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ArtCnn.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ArtCnnWeights.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="ImgDiffBuffer.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>

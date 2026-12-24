@@ -20,6 +20,7 @@
 #include "image.hpp"
 #include "ImgConverter.hpp"
 #include "Diff.hpp"
+#include "ArtCnn.hpp"
 #include <string>
 #include <algorithm>
 #include <cstdio>
@@ -2495,6 +2496,7 @@ protected:
 	static constexpr int RESAMPLE_POINT_CORNER = -4;
 	static constexpr int RESAMPLE_LINEAR_LIGHT = -5;
 	static constexpr int RESAMPLE_POINT_CENTER_DOWN = -6;
+	static constexpr int RESAMPLE_ARTCNN = -7;
 
 	struct ScaledImage
 	{
@@ -2811,6 +2813,22 @@ protected:
 		return true;
 	}
 
+	/**
+	 * @brief Enlarges a 32-bit image with the ArtCNN network, which gives sharp lines without
+	 * steps or halos: the network gives the brightness at x2, and Lanczos3 the colors and the rest
+	 * of the way to the wanted size.
+	 */
+	static bool ResizeImageArtCnn(const Image& src, Image& dst, unsigned width, unsigned height)
+	{
+		Image doubled;
+		if (!ResizeImage(src, doubled, src.width() * 2, src.height() * 2, FILTER_LANCZOS3) || !ArtCnn::SetBrightness(src, doubled))
+			return ResizeImage(src, dst, width, height, FILTER_LANCZOS3);
+		if (doubled.width() != width || doubled.height() != height)
+			return ResizeImage(doubled, dst, width, height, FILTER_LANCZOS3);
+		dst.getFipImage()->swap(*doubled.getFipImage());
+		return true;
+	}
+
 	static double MeanAbsoluteDifference(const Image& a, const Image& b)
 	{
 		const unsigned w = a.width(), h = a.height();
@@ -2835,19 +2853,19 @@ protected:
 	 *
 	 * Enlarging the smaller image is the same in reverse: when the larger one was only enlarged from
 	 * it with a common filter, hardly any difference remains, which tells it from a real larger
-	 * image. Next to a real one, no filter is clearly closer than Lanczos3, and Lanczos3 leaves the
-	 * fewest differences, so another filter must be clearly closer to be used.
+	 * image. Next to a real one, the ArtCNN network is the easiest to judge by eye and usually the
+	 * closest, so a filter must be clearly closer to be used.
 	 *
-	 * When ref has another size (the aspect ratios differ), Catmull-Rom shrinks and Lanczos3 enlarges.
+	 * When ref has another size (the aspect ratios differ), Catmull-Rom shrinks and ArtCNN enlarges.
 	 */
 	static bool ResizeImageMatching(const Image& src, Image& dst, unsigned width, unsigned height, const Image *ref, int& chosen)
 	{
 		const bool up = width > src.width() || height > src.height();
-		chosen = up ? FILTER_LANCZOS3 : FILTER_CATMULLROM;
+		chosen = up ? RESAMPLE_ARTCNN : FILTER_CATMULLROM;
 		if (!ref || ref->width() != width || ref->height() != height)
 			return ResizeImageWith(src, dst, width, height, chosen);
-		// Lanczos3 comes last: see below
-		static const std::vector<int> enlargers = { FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3 };
+		// ArtCNN comes last: see below
+		static const std::vector<int> enlargers = { FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3, RESAMPLE_ARTCNN };
 		static const std::vector<int> shrinkers = { FILTER_BOX, FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3,
 			RESAMPLE_AREA, RESAMPLE_POINT_CENTER, RESAMPLE_POINT_CENTER_DOWN, RESAMPLE_POINT_CORNER, RESAMPLE_LINEAR_LIGHT };
 		const std::vector<int>& filters = up ? enlargers : shrinkers;
@@ -2864,8 +2882,10 @@ protected:
 		for (std::future<void>& t : tries)
 			t.get();
 		size_t best = std::min_element(diff.begin(), diff.end()) - diff.begin();
-		if (up && diff[best] > 0.95 * diff.back())
-			best = count - 1;   // Lanczos3
+		// Compared with ArtCNN, a filter's error is below 0.9 for the upscales made with it, JPEG
+		// copies included, and above for real larger images (from x1.2 on)
+		if (up && diff[best] > 0.9 * diff.back())
+			best = count - 1;   // ArtCNN
 		if (diff[best] == DBL_MAX)
 			return false;
 		chosen = filters[best];
@@ -2888,6 +2908,8 @@ protected:
 			return ResizeImagePoint(src, dst, width, height, filter);
 		case RESAMPLE_LINEAR_LIGHT:
 			return ResizeImageLinearLight(src, dst, width, height);
+		case RESAMPLE_ARTCNN:
+			return ResizeImageArtCnn(src, dst, width, height);
 		default:
 			return ResizeImage(src, dst, width, height, static_cast<FREE_IMAGE_FILTER>(filter));
 		}
