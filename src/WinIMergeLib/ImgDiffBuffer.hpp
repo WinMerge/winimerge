@@ -23,12 +23,17 @@
 #include <string>
 #include <algorithm>
 #include <cstdio>
+#include <cfloat>
+#include <climits>
 #include <cstring>
 #include <cmath>
 #include <vector>
 #include <chrono>
 #include <cmath>
 #include <cassert>
+#include <cstdint>
+#include <future>
+#include <iterator>
 
 enum OP_TYPE
 {
@@ -488,6 +493,9 @@ public:
 	enum DIFF_ALGORITHM {
 		MYERS_DIFF, MINIMAL_DIFF, PATIENCE_DIFF, HISTOGRAM_DIFF, NONE_DIFF
 	};
+	enum IMAGE_SCALING_MODE {
+		IMAGE_SCALING_NONE = 0, IMAGE_SCALING_UP_NEAREST_INTEGER, IMAGE_SCALING_UP_SMOOTH, IMAGE_SCALING_DOWN_MATCHED
+	};
 	
 	enum { BLINK_INTERVAL = 800 };
 	enum { OVERLAY_ANIMATION_INTERVAL = 1000 };
@@ -521,6 +529,8 @@ public:
 		, m_blinkInterval(BLINK_INTERVAL)
 		, m_overlayAnimationInterval(OVERLAY_ANIMATION_INTERVAL)
 		, m_lastErrorCode(0)
+		, m_followPending(true)
+		, m_imageScalingMode(IMAGE_SCALING_NONE)
 	{
 		for (int i = 0; i < 3; ++i)
 			m_currentPage[i] = 0;
@@ -747,6 +757,7 @@ public:
 		if (m_insertionDeletionDetectionMode == insertionDeletionDetectionMode)
 			return;
 		m_insertionDeletionDetectionMode = insertionDeletionDetectionMode;
+		m_followPending = true;
 		CompareImages();
 	}
 
@@ -876,6 +887,7 @@ public:
 			if (m_imgConverter[pane].isValid())
 				ChangePage(pane, m_currentPage[pane]);
 		}
+		m_followPending = true;
 		CompareImages();
 	}
 
@@ -897,6 +909,7 @@ public:
 		if (m_angle[pane] == angle)
 			return;
 		m_angle[pane] = angle;
+		m_followPending = true;
 		CompareImages();
 	}
 
@@ -914,6 +927,7 @@ public:
 		if (m_horizontalFlip[pane] == flip)
 			return;
 		m_horizontalFlip[pane] = flip;
+		m_followPending = true;
 		CompareImages();
 	}
 
@@ -931,6 +945,7 @@ public:
 		if (m_verticalFlip[pane] == flip)
 			return;
 		m_verticalFlip[pane] = flip;
+		m_followPending = true;
 		CompareImages();
 	}
 
@@ -955,6 +970,85 @@ public:
 	void SetPreferWICDecoder(bool preferWIC)
 	{
 		m_preferWICDecoder = preferWIC;
+	}
+
+	/**
+	 * @brief Whether the view decides where an image lies: with IMAGE_SCALING_UP_NEAREST_INTEGER, an
+	 * enlarged image that is still smaller than the largest one (a whole number is seldom the exact
+	 * ratio), or a smaller image of the same shape that no whole number can enlarge.
+	 */
+	bool IsFollowingView(int pane) const
+	{
+		if (m_imageScalingMode != IMAGE_SCALING_UP_NEAREST_INTEGER || pane < 0 || pane >= m_nImages)
+			return false;
+		const Size<unsigned> largest = GetLargestPreprocessedSize();
+		const unsigned w = m_imgPreprocessed[pane].width(), h = m_imgPreprocessed[pane].height();
+		if (w == 0 || h == 0 || (w == largest.cx && h == largest.cy))
+			return false;
+		return IsImageScaled(pane) || IsSameShape(w, h, largest.cx, largest.cy);
+	}
+
+	bool IsFollowingView() const
+	{
+		for (int i = 0; i < m_nImages; ++i)
+			if (IsFollowingView(i))
+				return true;
+		return false;
+	}
+
+	/**
+	 * @brief Sets the point (in canvas pixels, normally the middle of the view) at which the images
+	 * line up. An image that follows the view is placed at t * (largest size - its size), where t is
+	 * the point's position across the canvas (0 at the left or top, 1 at the right or bottom), so the
+	 * content under the point is the same in every pane.
+	 * @return true if the images were moved (and compared again).
+	 */
+	bool SetFollowPoint(int x, int y)
+	{
+		const Size<unsigned> canvas = GetMaxWidthHeight();
+		if (canvas.cx == 0 || canvas.cy == 0)
+			return false;
+		m_followX = (std::clamp)(static_cast<double>(x) / canvas.cx, 0.0, 1.0);
+		m_followY = (std::clamp)(static_cast<double>(y) / canvas.cy, 0.0, 1.0);
+		bool moved = false;
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			const Point<int> o = CalcFollowOffset(i);
+			if (IsFollowingView(i) && (o.x != m_followOffset[i].x || o.y != m_followOffset[i].y))
+				moved = true;
+		}
+		if (!moved)
+			return false;
+		PlaceFollowingImages();
+		ComparePreprocessedImages();
+		return true;
+	}
+
+	IMAGE_SCALING_MODE GetImageScalingMode() const
+	{
+		return m_imageScalingMode;
+	}
+
+	void SetImageScalingMode(IMAGE_SCALING_MODE mode)
+	{
+		if (m_imageScalingMode == mode)
+			return;
+		m_imageScalingMode = mode;
+		m_followPending = true;
+		CompareImages();
+	}
+
+	/**
+	 * @brief Returns how much the image in a pane is currently scaled for comparison
+	 * (preprocessed size / original size, 1.0 when the image is not scaled).
+	 */
+	void GetImageScale(int pane, double& scaleX, double& scaleY) const
+	{
+		scaleX = scaleY = 1.0;
+		if (pane < 0 || pane >= m_nImages)
+			return;
+		scaleX = m_scaledImage[pane].scaleX;
+		scaleY = m_scaledImage[pane].scaleY;
 	}
 
 	const DiffInfo *GetDiffInfo(int diffIndex) const
@@ -1143,6 +1237,17 @@ public:
 			return;
 
 		PreprocessImages();
+		if (m_followPending)
+			PlaceFollowingImages();
+		ComparePreprocessedImages();
+	}
+
+	// Preprocessing does not read the offsets, so a change of offsets alone
+	// only needs this part of CompareImages().
+	void ComparePreprocessedImages()
+	{
+		if (m_nImages <= 1)
+			return;
 
 		InitializeDiff();
 		if (m_nImages == 2)
@@ -1245,7 +1350,11 @@ public:
 			m_imgPreprocessed[i].clear();
 			m_offset[i].x = 0;
 			m_offset[i].y = 0;
+			m_followOffset[i].x = 0;
+			m_followOffset[i].y = 0;
+			m_scaledImage[i] = ScaledImage();
 		}
+		m_followPending = true;
 		m_nImages = 0;
 		return true;
 	}
@@ -1439,6 +1548,46 @@ public:
 
 	bool ConvertToRealPos(int pane, int x, int y, int& rx, int& ry, bool clamp = true) const
 	{
+		bool inside = ConvertToScaledPos(pane, x, y, rx, ry, clamp);
+		if (IsImageScaled(pane))
+		{
+			// the original pixel that the scaled pixel was resampled from
+			const ScaledImage& scaled = m_scaledImage[pane];
+			rx = static_cast<int>(std::floor((rx + 0.5) / scaled.scaleX));
+			ry = static_cast<int>(std::floor((ry + 0.5) / scaled.scaleY));
+			if (clamp)
+			{
+				rx = std::clamp(rx, 0, static_cast<int>(scaled.srcWidth) - 1);
+				ry = std::clamp(ry, 0, static_cast<int>(scaled.srcHeight) - 1);
+			}
+		}
+		return inside;
+	}
+
+	/**
+	 * @brief Like ConvertToRealPos(), for a position on the boundary between pixels, such as
+	 * an edge of a selection. In a scaled image, the result is the boundary in front of the
+	 * first original pixel whose centre lies at or after the position, so that a rectangle
+	 * converts to the original pixels whose centres lie inside it.
+	 */
+	bool ConvertToRealEdgePos(int pane, int x, int y, int& rx, int& ry, bool clamp = true) const
+	{
+		if (!IsImageScaled(pane))
+			return ConvertToRealPos(pane, x, y, rx, ry, clamp);
+		bool inside = ConvertToScaledPos(pane, x, y, rx, ry, false);
+		const ScaledImage& scaled = m_scaledImage[pane];
+		rx = ScaledToRealEdge(rx, scaled.scaleX);
+		ry = ScaledToRealEdge(ry, scaled.scaleY);
+		if (clamp)
+		{
+			rx = std::clamp(rx, 0, static_cast<int>(scaled.srcWidth));
+			ry = std::clamp(ry, 0, static_cast<int>(scaled.srcHeight));
+		}
+		return inside;
+	}
+
+	bool ConvertToScaledPos(int pane, int x, int y, int& rx, int& ry, bool clamp = true) const
+	{
 		x -= m_offset[pane].x;
 		y -= m_offset[pane].y;
 
@@ -1508,10 +1657,10 @@ public:
 				}
 			}
 			ry = y - m_lineDiffInfos.back().dendmax + m_lineDiffInfos.back().end[pane];
-			if (ry >= GetImageHeight(pane))
+			if (ry >= GetScaledImageHeight(pane))
 			{
 				if (clamp)
-					ry = GetImageHeight(pane) - 1;
+					ry = GetScaledImageHeight(pane) - 1;
 				inside = false;
 			}
 			return inside;
@@ -1551,10 +1700,10 @@ public:
 				}
 			}
 			rx = x - m_lineDiffInfos.back().dendmax + m_lineDiffInfos.back().end[pane];
-			if (rx >= GetImageWidth(pane))
+			if (rx >= GetScaledImageWidth(pane))
 			{
 				if (clamp)
-					rx = GetImageWidth(pane) - 1;
+					rx = GetScaledImageWidth(pane) - 1;
 				inside = false;
 			}
 			return inside;
@@ -1657,6 +1806,7 @@ protected:
 			m_imgOrig32[pane].convertTo32Bits();
 			if (m_currentDiffIndex >= 0)
 				m_currentDiffIndex = 0;
+			m_followPending = true;
 		}
 	}
 
@@ -1670,6 +1820,67 @@ protected:
 			hmax = (std::max)(hmax, static_cast<unsigned>(m_imgPreprocessed[i].height()) + m_offset[i].y);
 		}
 		return Size<unsigned>(wmax, hmax);
+	}
+
+	Size<unsigned> GetLargestPreprocessedSize() const
+	{
+		Size<unsigned> largest(0, 0);
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			largest.cx = (std::max)(largest.cx, m_imgPreprocessed[i].width());
+			largest.cy = (std::max)(largest.cy, m_imgPreprocessed[i].height());
+		}
+		return largest;
+	}
+
+	/**
+	 * @brief Whether w x h could be a smaller copy of an image of wmax x hmax: enlarged until it
+	 * touches wmax x hmax, it fills it but for the rounding of the copy's size.
+	 */
+	static bool IsSameShape(unsigned w, unsigned h, unsigned wmax, unsigned hmax)
+	{
+		const double s = (std::min)(static_cast<double>(wmax) / w, static_cast<double>(hmax) / h);
+		return s > 1.0 && std::abs(w * s - wmax) <= s && std::abs(h * s - hmax) <= s;
+	}
+
+	/**
+	 * @brief Where the view puts pane's image, before manual offsets: see SetFollowPoint().
+	 */
+	Point<int> CalcFollowOffset(int pane) const
+	{
+		if (!IsFollowingView(pane))
+			return Point<int>(0, 0);
+		const Size<unsigned> largest = GetLargestPreprocessedSize();
+		return Point<int>(
+			static_cast<int>(std::lround((largest.cx - m_imgPreprocessed[pane].width()) * m_followX)),
+			static_cast<int>(std::lround((largest.cy - m_imgPreprocessed[pane].height()) * m_followY)));
+	}
+
+	/**
+	 * @brief Moves the images that follow the view to where the view puts them, under any offset the
+	 * user has added with AddImageOffset(). Besides SetFollowPoint(), this is only needed when the
+	 * layout changes (opening images, changing the page, rotation, flip, insertion/deletion detection
+	 * or the size matching), so that edits such as CopyDiff() or Resize() do not move images.
+	 */
+	void PlaceFollowingImages()
+	{
+		m_followPending = false;
+		Point<int> offset[3];
+		int minx = INT_MAX, miny = INT_MAX;
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			const Point<int> followOffset = CalcFollowOffset(i);
+			offset[i].x = static_cast<int>(m_offset[i].x) - m_followOffset[i].x + followOffset.x;
+			offset[i].y = static_cast<int>(m_offset[i].y) - m_followOffset[i].y + followOffset.y;
+			m_followOffset[i] = followOffset;
+			minx = (std::min)(minx, offset[i].x);
+			miny = (std::min)(miny, offset[i].y);
+		}
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			m_offset[i].x = offset[i].x - minx;
+			m_offset[i].y = offset[i].y - miny;
+		}
 	}
 
 	void InitializeDiff()
@@ -2124,22 +2335,22 @@ protected:
 		}	
 	}
 
-	void CopyImageWithGhostLine(const std::vector<LineDiffInfo>& lineDiffInfos, int npanes, Image src[], Image dst[])
+	void CopyImageWithGhostLine(const std::vector<LineDiffInfo>& lineDiffInfos, int npanes, const Image *const src[], Image dst[])
 	{
 		unsigned nlines;
 		if (lineDiffInfos.size() == 0)
 		{
-			nlines = src[0].height();
+			nlines = src[0]->height();
 		}
 		else
 		{
 			const LineDiffInfo& lastLineDiff = lineDiffInfos.back();
-			nlines = (lastLineDiff.dendmax + 1) + src[0].height() - (lastLineDiff.end[0] + 1);
+			nlines = (lastLineDiff.dendmax + 1) + src[0]->height() - (lastLineDiff.end[0] + 1);
 		}
 
 		int ydst = 0;
 		for (int pane = 0; pane < npanes; ++pane)
-			dst[pane].setSize(src[pane].width(), nlines);
+			dst[pane].setSize(src[pane]->width(), nlines);
 		for (size_t i = 0; i < lineDiffInfos.size(); ++i)
 		{
 			const LineDiffInfo& lineDiffInfo = lineDiffInfos[i];
@@ -2148,7 +2359,7 @@ protected:
 			{
 				int orgydst = ydst;
 				for (int ysrc = (i > 0) ? (lineDiffInfos[i - 1].end[pane] + 1) : 0; ysrc < lineDiffInfo.begin[pane]; ++ysrc)
-					memcpy(dst[pane].scanLine(ydst++), src[pane].scanLine(ysrc), src[pane].width() * 4);
+					memcpy(dst[pane].scanLine(ydst++), src[pane]->scanLine(ysrc), src[pane]->width() * 4);
 				ydst = orgydst;
 			}
 
@@ -2157,7 +2368,7 @@ protected:
 			{
 				int orgydst = ydst;
 				for (int ysrc = lineDiffInfo.begin[pane]; ysrc <= lineDiffInfo.end[pane]; ++ysrc)
-					memcpy(dst[pane].scanLine(ydst++), src[pane].scanLine(ysrc), src[pane].width() * 4);
+					memcpy(dst[pane].scanLine(ydst++), src[pane]->scanLine(ysrc), src[pane]->width() * 4);
 				ydst = orgydst;
 			}
 			ydst = lineDiffInfo.dendmax + 1;
@@ -2167,8 +2378,8 @@ protected:
 		{
 			int orgydst = ydst;
 			for (int ysrc = (lineDiffInfos.size() > 0) ? (lineDiffInfos[lineDiffInfos.size() - 1].end[pane] + 1) : 0;
-				ysrc < static_cast<int>(src[pane].height()); ++ysrc)
-				memcpy(dst[pane].scanLine(ydst++), src[pane].scanLine(ysrc), src[pane].width() * 4);
+				ysrc < static_cast<int>(src[pane]->height()); ++ysrc)
+				memcpy(dst[pane].scanLine(ydst++), src[pane]->scanLine(ysrc), src[pane]->width() * 4);
 			ydst = orgydst;
 		}
 	}
@@ -2278,6 +2489,487 @@ protected:
 		CImgDiffBuffer& m_buffer;
 	};
 
+	// Filters that are not among FreeImage's
+	static constexpr int RESAMPLE_AREA = -2;
+	static constexpr int RESAMPLE_POINT_CENTER = -3;
+	static constexpr int RESAMPLE_POINT_CORNER = -4;
+	static constexpr int RESAMPLE_LINEAR_LIGHT = -5;
+	static constexpr int RESAMPLE_POINT_CENTER_DOWN = -6;
+
+	struct ScaledImage
+	{
+		Image image;               // the scaled image (empty when the pane is not scaled)
+		std::uint64_t key = 0;     // identifies the source image, target size and mode of `image`
+		unsigned srcWidth = 0;     // size of the (rotated/flipped) original image
+		unsigned srcHeight = 0;
+		unsigned width = 0;        // size after scaling
+		unsigned height = 0;
+		double scaleX = 1.0;       // width / srcWidth
+		double scaleY = 1.0;       // height / srcHeight
+		int filter = -1;           // the filter matched for matchedWidth x matchedHeight
+		unsigned matchedWidth = 0;
+		unsigned matchedHeight = 0;
+	};
+
+	bool IsImageScaled(int pane) const
+	{
+		return m_scaledImage[pane].scaleX != 1.0 || m_scaledImage[pane].scaleY != 1.0;
+	}
+
+	static int ScaledToRealEdge(int e, double scale)
+	{
+		return static_cast<int>(std::ceil(e / scale - 0.5));
+	}
+
+	/**
+	 * @brief Returns the original pixels [rx0, rx1) x [ry0, ry1) that the pixel (sx, sy) of the
+	 * scaled image stands for: those whose centres lie inside it (the pixel itself when the
+	 * image is not scaled, one or none when it is enlarged, one or more when it is shrunk).
+	 */
+	void ScaledToRealPixels(int pane, int sx, int sy, int& rx0, int& ry0, int& rx1, int& ry1) const
+	{
+		if (!IsImageScaled(pane))
+		{
+			rx0 = sx;
+			ry0 = sy;
+			rx1 = sx + 1;
+			ry1 = sy + 1;
+			return;
+		}
+		const ScaledImage& scaled = m_scaledImage[pane];
+		rx0 = (std::max)(ScaledToRealEdge(sx, scaled.scaleX), 0);
+		ry0 = (std::max)(ScaledToRealEdge(sy, scaled.scaleY), 0);
+		rx1 = (std::min)(ScaledToRealEdge(sx + 1, scaled.scaleX), static_cast<int>(scaled.srcWidth));
+		ry1 = (std::min)(ScaledToRealEdge(sy + 1, scaled.scaleY), static_cast<int>(scaled.srcHeight));
+	}
+
+	/**
+	 * @brief Whether differences can be copied into a pane. Not into a pane that is shown through a
+	 * smoothing filter (IMAGE_SCALING_UP_SMOOTH, IMAGE_SCALING_DOWN_MATCHED): the copied pixels would
+	 * be resampled together with their neighbours again, so the difference would grow instead of
+	 * disappear.
+	 */
+	bool CanCopyDiffTo(int pane) const
+	{
+		return !IsImageScaled(pane) || m_imageScalingMode == IMAGE_SCALING_UP_NEAREST_INTEGER;
+	}
+
+	/**
+	 * @brief Returns the image a pane shows: its scaled image, or the original when it is not scaled.
+	 */
+	const Image& GetShownImage(int pane) const
+	{
+		return IsImageScaled(pane) ? m_scaledImage[pane].image : m_imgOrig32[pane];
+	}
+
+	bool IsAnyImageScaled() const
+	{
+		for (int i = 0; i < m_nImages; ++i)
+			if (IsImageScaled(i))
+				return true;
+		return false;
+	}
+
+	int GetScaledImageWidth(int pane) const
+	{
+		return IsImageScaled(pane) ? static_cast<int>(m_scaledImage[pane].width) : GetImageWidth(pane);
+	}
+
+	int GetScaledImageHeight(int pane) const
+	{
+		return IsImageScaled(pane) ? static_cast<int>(m_scaledImage[pane].height) : GetImageHeight(pane);
+	}
+
+	/**
+	 * @brief Computes the size an image of w x h pixels is scaled to for comparison.
+	 *
+	 * wmin/hmin and wmax/hmax are the smallest and largest widths and heights of all images.
+	 * IMAGE_SCALING_UP_NEAREST_INTEGER enlarges by the largest whole-number factor that keeps
+	 * the image within wmax x hmax. IMAGE_SCALING_UP_SMOOTH enlarges until the image touches
+	 * wmax x hmax, IMAGE_SCALING_DOWN_MATCHED shrinks until it touches wmin x hmin. When the
+	 * aspect ratios differ by no more than the rounding of a resized copy, the size snaps to the
+	 * reference size so that both edges line up.
+	 */
+	void CalcScaledImageSize(unsigned w, unsigned h, unsigned wmin, unsigned hmin, unsigned wmax, unsigned hmax,
+		unsigned& tw, unsigned& th) const
+	{
+		tw = w;
+		th = h;
+		if (w == 0 || h == 0)
+			return;
+		switch (m_imageScalingMode)
+		{
+		case IMAGE_SCALING_UP_NEAREST_INTEGER:
+		{
+			const unsigned k = (std::min)(wmax / w, hmax / h);
+			if (k > 1)
+			{
+				tw = w * k;
+				th = h * k;
+			}
+			break;
+		}
+		case IMAGE_SCALING_UP_SMOOTH:
+		case IMAGE_SCALING_DOWN_MATCHED:
+		{
+			const bool up = (m_imageScalingMode == IMAGE_SCALING_UP_SMOOTH);
+			const unsigned rw = up ? wmax : wmin;
+			const unsigned rh = up ? hmax : hmin;
+			const double sx = static_cast<double>(rw) / w;
+			const double sy = static_cast<double>(rh) / h;
+			const double s = up ? (std::min)(sx, sy) : (std::max)(sx, sy);
+			if (up ? (s <= 1.0) : (s >= 1.0))
+				break;
+			const double tolerance = (std::max)(s, 1.0); // one source pixel
+			tw = (std::abs(w * s - rw) <= tolerance) ? rw : (std::max)(1u, static_cast<unsigned>(w * s + 0.5));
+			th = (std::abs(h * s - rh) <= tolerance) ? rh : (std::max)(1u, static_cast<unsigned>(h * s + 0.5));
+			break;
+		}
+		default:
+			break;
+		}
+	}
+
+	static std::uint64_t HashImage(const Image& img, std::uint64_t seed)
+	{
+		std::uint64_t hash = 14695981039346656037ULL ^ seed; // FNV-1a
+		const unsigned w = img.width(), h = img.height();
+		hash = (hash ^ w) * 1099511628211ULL;
+		hash = (hash ^ h) * 1099511628211ULL;
+		for (unsigned y = 0; y < h; ++y)
+		{
+			const unsigned char *p = img.scanLine(y);
+			for (unsigned x = 0; x < w * 4; x += 8)
+			{
+				std::uint64_t v = 0;
+				memcpy(&v, p + x, (std::min)(8u, w * 4 - x));
+				hash = (hash ^ v) * 1099511628211ULL;
+			}
+		}
+		return hash;
+	}
+
+	/**
+	 * @brief Resamples a 32-bit image with one of FreeImage's filters. With FILTER_BOX at a
+	 * whole-number factor this is exactly nearest neighbour. FreeImage keeps 8 bits per channel
+	 * between its horizontal and vertical pass, as Pillow and most other resamplers do, which is
+	 * what is wanted when reproducing how a smaller copy was made. It enlarges vertically first,
+	 * they horizontally, which differs next to hard edges, so an enlargement is done in two steps.
+	 */
+	static bool ResizeImage(const Image& src, Image& dst, unsigned width, unsigned height, FREE_IMAGE_FILTER filter)
+	{
+		FIBITMAP *dib = static_cast<FIBITMAP *>(*const_cast<fipImageEx *>(src.getImage()));
+		FIBITMAP *resized;
+		if (width > src.width() && height != src.height())
+		{
+			FIBITMAP *widened = FreeImage_Rescale(dib, width, src.height(), filter);
+			resized = widened ? FreeImage_Rescale(widened, width, height, filter) : nullptr;
+			FreeImage_Unload(widened);
+		}
+		else
+			resized = FreeImage_Rescale(dib, width, height, filter);
+		if (!resized)
+			return false;
+		*dst.getFipImage() = resized;
+		return true;
+	}
+
+	/**
+	 * @brief Shrinks a 32-bit image by area averaging: every source pixel counts in proportion to the
+	 * part of it that a destination pixel covers. This is OpenCV's INTER_AREA (used e.g. by Discord)
+	 * and what "supersampling" or "box" shrinkers in many programs do; FreeImage's box filter weighs
+	 * whole pixels, so it gives the same result only at whole-number factors.
+	 */
+	static bool ResizeImageArea(const Image& src, Image& dst, unsigned width, unsigned height)
+	{
+		const unsigned sw = src.width(), sh = src.height();
+		if (width == 0 || height == 0 || width > sw || height > sh)
+			return false;
+		struct Tap { unsigned index; float weight; };
+		auto makeTaps = [](unsigned srcSize, unsigned dstSize)
+		{
+			std::vector<std::vector<Tap>> taps(dstSize);
+			const double scale = static_cast<double>(srcSize) / dstSize;
+			for (unsigned i = 0; i < dstSize; ++i)
+			{
+				const double x0 = i * scale, x1 = (i + 1) * scale;
+				for (unsigned j = static_cast<unsigned>(x0); j < srcSize && j < x1; ++j)
+				{
+					const double covered = (std::min)(x1, j + 1.0) - (std::max)(x0, static_cast<double>(j));
+					if (covered > 1e-9)
+						taps[i].push_back({ j, static_cast<float>(covered / scale) });
+				}
+			}
+			return taps;
+		};
+		const std::vector<std::vector<Tap>> tx = makeTaps(sw, width), ty = makeTaps(sh, height);
+		std::vector<float> sum(static_cast<size_t>(width) * 4);
+		dst.setSize(width, height);
+		for (unsigned y = 0; y < height; ++y)
+		{
+			std::fill(sum.begin(), sum.end(), 0.f);
+			for (const Tap& row : ty[y])
+			{
+				const unsigned char *s = src.scanLine(row.index);
+				for (unsigned x = 0; x < width; ++x)
+				{
+					float px[4] = {};
+					for (const Tap& col : tx[x])
+						for (int c = 0; c < 4; ++c)
+							px[c] += col.weight * s[col.index * 4 + c];
+					for (int c = 0; c < 4; ++c)
+						sum[x * 4 + c] += row.weight * px[c];
+				}
+			}
+			unsigned char *d = dst.scanLine(y);
+			for (unsigned i = 0; i < width * 4; ++i)
+				d[i] = static_cast<unsigned char>((std::min)((std::max)(sum[i] + 0.5f, 0.f), 255.f));
+		}
+		return true;
+	}
+
+	/**
+	 * @brief Shrinks a 32-bit image by taking one source pixel for each destination pixel, without any
+	 * averaging: the one under the destination pixel's center or under its top left corner (OpenCV's
+	 * INTER_NEAREST). Where the center lies between two source pixels, as in both directions at 1:2,
+	 * Pillow's NEAREST takes the right or lower one and ImageMagick's -sample the left or upper one
+	 * (RESAMPLE_POINT_CENTER_DOWN).
+	 */
+	static bool ResizeImagePoint(const Image& src, Image& dst, unsigned width, unsigned height, int filter)
+	{
+		const std::uint64_t sw = src.width(), sh = src.height();
+		if (width == 0 || height == 0 || sw == 0 || sh == 0)
+			return false;
+		const auto sourcePos = [filter](unsigned pos, std::uint64_t srcSize, unsigned dstSize)
+		{
+			const std::uint64_t twicePos = 2ULL * pos + (filter == RESAMPLE_POINT_CORNER ? 0 : 1);
+			return static_cast<unsigned>((twicePos * srcSize - (filter == RESAMPLE_POINT_CENTER_DOWN ? 1 : 0)) / (2ULL * dstSize));
+		};
+		dst.setSize(width, height);
+		for (unsigned y = 0; y < height; ++y)
+		{
+			const unsigned char *s = src.scanLine(sourcePos(y, sh, height));
+			unsigned char *d = dst.scanLine(y);
+			for (unsigned x = 0; x < width; ++x)
+				memcpy(d + x * 4, s + sourcePos(x, sw, width) * 4, 4);
+		}
+		return true;
+	}
+
+	/**
+	 * @brief Resamples a 32-bit image with Lanczos3 in linear light: the sRGB values are converted to
+	 * amounts of light first and back afterwards, as in ImageMagick's "-colorspace RGB -resize".
+	 */
+	static bool ResizeImageLinearLight(const Image& src, Image& dst, unsigned width, unsigned height)
+	{
+		const unsigned w = src.width(), h = src.height();
+		FIBITMAP *linear = FreeImage_AllocateT(FIT_RGBA16, w, h);
+		if (!linear)
+			return false;
+		std::uint16_t toLinear[256];
+		for (int i = 0; i < 256; ++i)
+		{
+			const double v = i / 255.0;
+			toLinear[i] = static_cast<std::uint16_t>(65535.0 * (v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4)) + 0.5);
+		}
+		for (unsigned y = 0; y < h; ++y)
+		{
+			const unsigned char *s = src.scanLine(h - 1 - y);
+			FIRGBA16 *d = reinterpret_cast<FIRGBA16 *>(FreeImage_GetScanLine(linear, y));
+			for (unsigned x = 0; x < w; ++x, s += 4)
+			{
+				d[x].red = toLinear[s[FI_RGBA_RED]];
+				d[x].green = toLinear[s[FI_RGBA_GREEN]];
+				d[x].blue = toLinear[s[FI_RGBA_BLUE]];
+				d[x].alpha = static_cast<WORD>(s[FI_RGBA_ALPHA] * 257);
+			}
+		}
+		FIBITMAP *resized = FreeImage_Rescale(linear, width, height, FILTER_LANCZOS3);
+		FreeImage_Unload(linear);
+		if (!resized)
+			return false;
+		std::vector<unsigned char> toSRGB(65536);
+		for (int i = 0; i < 65536; ++i)
+		{
+			const double v = i / 65535.0;
+			toSRGB[i] = static_cast<unsigned char>(255.0 * (v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1 / 2.4) - 0.055) + 0.5);
+		}
+		dst.setSize(width, height);
+		for (unsigned y = 0; y < height; ++y)
+		{
+			const FIRGBA16 *s = reinterpret_cast<const FIRGBA16 *>(FreeImage_GetScanLine(resized, height - 1 - y));
+			unsigned char *d = dst.scanLine(y);
+			for (unsigned x = 0; x < width; ++x, d += 4)
+			{
+				d[FI_RGBA_RED] = toSRGB[s[x].red];
+				d[FI_RGBA_GREEN] = toSRGB[s[x].green];
+				d[FI_RGBA_BLUE] = toSRGB[s[x].blue];
+				d[FI_RGBA_ALPHA] = static_cast<unsigned char>((s[x].alpha + 128) / 257);
+			}
+		}
+		FreeImage_Unload(resized);
+		return true;
+	}
+
+	static double MeanAbsoluteDifference(const Image& a, const Image& b)
+	{
+		const unsigned w = a.width(), h = a.height();
+		std::uint64_t sum = 0;
+		for (unsigned y = 0; y < h; ++y)
+		{
+			const unsigned char *p = a.scanLine(y), *q = b.scanLine(y);
+			for (unsigned x = 0; x < w * 4; ++x)
+				sum += (p[x] > q[x]) ? (p[x] - q[x]) : (q[x] - p[x]);
+		}
+		return (w > 0 && h > 0) ? static_cast<double>(sum) / (static_cast<double>(w) * h * 4) : 0.0;
+	}
+
+	/**
+	 * @brief Resizes src to width x height with the filter whose result is closest to ref.
+	 *
+	 * A smaller copy is usually made by a site or program that resamples with one of the common
+	 * filters (area averaging, bilinear, Mitchell, Catmull-Rom = "bicubic" in Pillow and libvips,
+	 * Lanczos3, also in linear light) or takes single pixels. Shrinking the larger image with the
+	 * same filter reproduces the copy almost exactly, so only real changes (and compression noise)
+	 * remain as differences.
+	 *
+	 * Enlarging the smaller image is the same in reverse: when the larger one was only enlarged from
+	 * it with a common filter, hardly any difference remains, which tells it from a real larger
+	 * image. Next to a real one, no filter is clearly closer than Lanczos3, and Lanczos3 leaves the
+	 * fewest differences, so another filter must be clearly closer to be used.
+	 *
+	 * When ref has another size (the aspect ratios differ), Catmull-Rom shrinks and Lanczos3 enlarges.
+	 */
+	static bool ResizeImageMatching(const Image& src, Image& dst, unsigned width, unsigned height, const Image *ref, int& chosen)
+	{
+		const bool up = width > src.width() || height > src.height();
+		chosen = up ? FILTER_LANCZOS3 : FILTER_CATMULLROM;
+		if (!ref || ref->width() != width || ref->height() != height)
+			return ResizeImageWith(src, dst, width, height, chosen);
+		// Lanczos3 comes last: see below
+		static const std::vector<int> enlargers = { FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3 };
+		static const std::vector<int> shrinkers = { FILTER_BOX, FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3,
+			RESAMPLE_AREA, RESAMPLE_POINT_CENTER, RESAMPLE_POINT_CENTER_DOWN, RESAMPLE_POINT_CORNER, RESAMPLE_LINEAR_LIGHT };
+		const std::vector<int>& filters = up ? enlargers : shrinkers;
+		const size_t count = filters.size();
+		std::vector<Image> resized(count);
+		std::vector<double> diff(count);
+		const auto tryFilter = [&](size_t i)
+		{
+			diff[i] = ResizeImageWith(src, resized[i], width, height, filters[i]) ? MeanAbsoluteDifference(resized[i], *ref) : DBL_MAX;
+		};
+		std::vector<std::future<void>> tries;
+		for (size_t i = 0; i < count; ++i)
+			tries.push_back(std::async(std::launch::async, tryFilter, i));
+		for (std::future<void>& t : tries)
+			t.get();
+		size_t best = std::min_element(diff.begin(), diff.end()) - diff.begin();
+		if (up && diff[best] > 0.95 * diff.back())
+			best = count - 1;   // Lanczos3
+		if (diff[best] == DBL_MAX)
+			return false;
+		chosen = filters[best];
+		dst.getFipImage()->swap(*resized[best].getFipImage());
+		return true;
+	}
+
+	/**
+	 * @brief Resamples with one of FreeImage's filters or a RESAMPLE_* one.
+	 */
+	static bool ResizeImageWith(const Image& src, Image& dst, unsigned width, unsigned height, int filter)
+	{
+		switch (filter)
+		{
+		case RESAMPLE_AREA:
+			return ResizeImageArea(src, dst, width, height);
+		case RESAMPLE_POINT_CENTER:
+		case RESAMPLE_POINT_CENTER_DOWN:
+		case RESAMPLE_POINT_CORNER:
+			return ResizeImagePoint(src, dst, width, height, filter);
+		case RESAMPLE_LINEAR_LIGHT:
+			return ResizeImageLinearLight(src, dst, width, height);
+		default:
+			return ResizeImage(src, dst, width, height, static_cast<FREE_IMAGE_FILTER>(filter));
+		}
+	}
+
+	/**
+	 * @brief Scales the images according to m_imageScalingMode and points src[pane] at the
+	 * scaled image of every pane that is scaled. Must be called while the images are
+	 * temporarily transformed (rotated/flipped). Scaled images are cached, so that
+	 * comparing again (e.g. after changing the color distance threshold) does not resample.
+	 */
+	void ScaleImages(const Image *src[3])
+	{
+		unsigned wmin = UINT_MAX, hmin = UINT_MAX, wmax = 0, hmax = 0;
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			wmin = (std::min)(wmin, m_imgOrig32[i].width());
+			hmin = (std::min)(hmin, m_imgOrig32[i].height());
+			wmax = (std::max)(wmax, m_imgOrig32[i].width());
+			hmax = (std::max)(hmax, m_imgOrig32[i].height());
+		}
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			ScaledImage& scaled = m_scaledImage[i];
+			const unsigned w = m_imgOrig32[i].width(), h = m_imgOrig32[i].height();
+			unsigned tw, th;
+			CalcScaledImageSize(w, h, wmin, hmin, wmax, hmax, tw, th);
+			scaled.srcWidth = w;
+			scaled.srcHeight = h;
+			scaled.width = tw;
+			scaled.height = th;
+			const double scaleX = (w > 0) ? static_cast<double>(tw) / w : 1.0;
+			const double scaleY = (h > 0) ? static_cast<double>(th) / h : 1.0;
+			if (scaleX != scaled.scaleX || scaleY != scaled.scaleY)
+				m_followPending = true;
+			scaled.scaleX = scaleX;
+			scaled.scaleY = scaleY;
+			if (tw == w && th == h)
+			{
+				scaled.image.clear();
+				scaled.key = 0;
+				continue;
+			}
+			const std::uint64_t key = HashImage(m_imgOrig32[i], (static_cast<std::uint64_t>(tw) << 32) ^ (th << 4) ^ m_imageScalingMode);
+			if (key != scaled.key || scaled.image.width() != tw || scaled.image.height() != th)
+			{
+				bool resized;
+				if (m_imageScalingMode != IMAGE_SCALING_UP_NEAREST_INTEGER)
+				{
+					// The filter that reproduces the smallest (or largest) image best describes how
+					// the copy was made, so it is chosen once per size; after an edit of either
+					// image, this one is only resized again with it.
+					const unsigned refWidth = m_imageScalingMode == IMAGE_SCALING_DOWN_MATCHED ? wmin : wmax;
+					const unsigned refHeight = m_imageScalingMode == IMAGE_SCALING_DOWN_MATCHED ? hmin : hmax;
+					if (scaled.filter == -1 || scaled.matchedWidth != tw || scaled.matchedHeight != th)
+					{
+						const Image *ref = nullptr;
+						for (int j = 0; j < m_nImages && !ref; ++j)
+							if (j != i && m_imgOrig32[j].width() == refWidth && m_imgOrig32[j].height() == refHeight)
+								ref = &m_imgOrig32[j];
+						resized = ResizeImageMatching(m_imgOrig32[i], scaled.image, tw, th, ref, scaled.filter);
+						scaled.matchedWidth = tw;
+						scaled.matchedHeight = th;
+					}
+					else
+						resized = ResizeImageWith(m_imgOrig32[i], scaled.image, tw, th, scaled.filter);
+				}
+				else
+					resized = ResizeImage(m_imgOrig32[i], scaled.image, tw, th, FILTER_BOX);
+				if (!resized)
+				{
+					scaled = ScaledImage();
+					scaled.srcWidth = scaled.width = w;
+					scaled.srcHeight = scaled.height = h;
+					continue;
+				}
+				scaled.key = key;
+			}
+			src[i] = &scaled.image;
+		}
+	}
+
 	void TransformImages(bool reverse)
 	{
 		m_temporarilyTransformed = !reverse;
@@ -2306,6 +2998,12 @@ protected:
 
 	void PreprocessImages()
 	{
+		TemporaryTransformation tmp(*this);
+
+		// the images to compare: the originals, or scaled copies (see m_imageScalingMode)
+		const Image *src[3] = { &m_imgOrig32[0], &m_imgOrig32[1], &m_imgOrig32[2] };
+		ScaleImages(src);
+
 		auto compfunc02 = [&](const LineDiffInfo & wd3) {
 			unsigned wlen0 = wd3.end[0] + 1 - wd3.begin[0];
 			unsigned wlen2 = wd3.end[2] + 1 - wd3.begin[2];
@@ -2314,15 +3012,13 @@ protected:
 			for (unsigned i = 0; i < wlen0; ++i)
 			{
 				if (!alineEquals(
-					m_imgOrig32[0], m_imgOrig32[2],
+					*src[0], *src[2],
 					wd3.begin[0] + i, wd3.begin[2] + i,
 					m_colorDistanceThreshold))
 					return false;
 			}
 			return true;
 		};
-		
-		TemporaryTransformation tmp(*this);
 
 		std::vector<LineDiffInfo> lineDiffInfos10, lineDiffInfos12;
 		switch (m_insertionDeletionDetectionMode)
@@ -2330,20 +3026,20 @@ protected:
 		case INSERTION_DELETION_DETECTION_VERTICAL:
 		{
 			if (m_nImages == 2)
-				 m_lineDiffInfos = MakeLineDiff(m_imgOrig32[0], m_imgOrig32[1]);
+				 m_lineDiffInfos = MakeLineDiff(*src[0], *src[1]);
 			else
 			{
-				lineDiffInfos10 = MakeLineDiff(m_imgOrig32[1], m_imgOrig32[0]);
-				lineDiffInfos12 = MakeLineDiff(m_imgOrig32[1], m_imgOrig32[2]);
+				lineDiffInfos10 = MakeLineDiff(*src[1], *src[0]);
+				lineDiffInfos12 = MakeLineDiff(*src[1], *src[2]);
 				m_lineDiffInfos = ::Make3WayLineDiff(lineDiffInfos10, lineDiffInfos12, compfunc02);
 			}
-			PrimeLineDiffInfos(m_lineDiffInfos, m_nImages, m_imgOrig32[0].height());
-			CopyImageWithGhostLine(m_lineDiffInfos, m_nImages, m_imgOrig32, m_imgPreprocessed);
+			PrimeLineDiffInfos(m_lineDiffInfos, m_nImages, src[0]->height());
+			CopyImageWithGhostLine(m_lineDiffInfos, m_nImages, src, m_imgPreprocessed);
 			break;
 		}
 		case INSERTION_DELETION_DETECTION_HORIZONTAL:
 		{
-			Image imgTransposed[3] = { m_imgOrig32[0], m_imgOrig32[1], m_imgOrig32[2] };
+			Image imgTransposed[3] = { *src[0], *src[1], *src[2] };
 			for (int pane = 0; pane < m_nImages; ++pane)
 				imgTransposed[pane].rotate(-90);
 			if (m_nImages == 2)
@@ -2354,8 +3050,9 @@ protected:
 				lineDiffInfos12 = MakeLineDiff(imgTransposed[1], imgTransposed[2]);
 				m_lineDiffInfos = ::Make3WayLineDiff(lineDiffInfos10, lineDiffInfos12, compfunc02);
 			}
-			PrimeLineDiffInfos(m_lineDiffInfos, m_nImages, m_imgOrig32[0].height());
-			CopyImageWithGhostLine(m_lineDiffInfos, m_nImages, imgTransposed, m_imgPreprocessed);
+			PrimeLineDiffInfos(m_lineDiffInfos, m_nImages, src[0]->height());
+			const Image *transposed[3] = { &imgTransposed[0], &imgTransposed[1], &imgTransposed[2] };
+			CopyImageWithGhostLine(m_lineDiffInfos, m_nImages, transposed, m_imgPreprocessed);
 			for (int pane = 0; pane < m_nImages; ++pane)
 				m_imgPreprocessed[pane].rotate(90);
 			break;
@@ -2363,7 +3060,7 @@ protected:
 		default:
 			m_lineDiffInfos.clear();
 			for (int i = 0; i < m_nImages; ++i)
-				m_imgPreprocessed[i] = m_imgOrig32[i];
+				m_imgPreprocessed[i] = *src[i];
 			break;
 		}
 	}
@@ -2410,4 +3107,9 @@ protected:
 	int m_lastErrorCode;
 	bool m_imgDiffIsTransparent[3]{};
 	bool m_preferWICDecoder;
+	double m_followX = 0.5, m_followY = 0.5;   // the point at which the images line up, as fractions of the canvas
+	Point<int> m_followOffset[3];
+	bool m_followPending;
+	IMAGE_SCALING_MODE m_imageScalingMode;
+	ScaledImage m_scaledImage[3];
 };

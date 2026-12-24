@@ -49,6 +49,9 @@ namespace
 class CImgMergeWindow : public IImgMergeWindow
 {
 	static constexpr int TIMER_INTERVAL = 25;
+	static constexpr UINT_PTR FOLLOW_VIEW_TIMER = 3;
+	static constexpr UINT FOLLOW_VIEW_DELAY = 500;     // ms after the last scroll
+	static constexpr int FOLLOW_VIEW_AT_ONCE = 15;     // ms that lining up may take to be done at every scroll step
 
 	struct EventListenerInfo 
 	{
@@ -351,6 +354,7 @@ public:
 			return;
 		for (int i = 0; i < 3; ++i)
 			m_imgWindow[i].SetZoom(zoom);
+		ScheduleFollowView();
 
 		Event evt;
 		evt.eventType = REFRESH;
@@ -543,6 +547,19 @@ public:
 	void SetPreferWICDecoder(bool preferred) override
 	{
 		m_buffer.SetPreferWICDecoder(preferred);
+	}
+
+	IMAGE_SCALING_MODE GetImageScalingMode() const override
+	{
+		return static_cast<IMAGE_SCALING_MODE>(m_buffer.GetImageScalingMode());
+	}
+
+	void SetImageScalingMode(IMAGE_SCALING_MODE mode) override
+	{
+		m_buffer.SetImageScalingMode(static_cast<CImgMergeBuffer::IMAGE_SCALING_MODE>(mode));
+		UpdateScrollBars();
+		Invalidate();
+		FollowView();
 	}
 
 	int  GetDiffCount() const override
@@ -811,7 +828,8 @@ public:
 		fipImageEx image;
 		image.pasteFromClipboard();
 		image.convertTo32Bits();
-		imgWindow.SetOverlappedImage(image);
+		// on the image's top-left corner, which is not that of the canvas when the image has an offset
+		imgWindow.SetOverlappedImage(image, GetImageOffset(pane));
 		imgWindow.Invalidate();
 		return true;
 	}
@@ -858,6 +876,8 @@ public:
 	{
 		if (!m_hWnd)
 			return;
+		// jumping to a difference keeps the layout: lining the images up there would move the differences themselves
+		KillTimer(m_hWnd, FOLLOW_VIEW_TIMER);
 		if (diffIndex >= 0 && diffIndex < m_buffer.GetDiffCount())
 		{
 			Rect<int> rc = m_buffer.GetDiffInfo(diffIndex)->rc;
@@ -882,6 +902,7 @@ public:
 			return;
 		for (int i = 0; i < m_nImages; ++i)
 			m_imgWindow[i].ScrollTo(x, y, force);
+		ScheduleFollowView();
 		Event evt;
 		evt.eventType = VSCROLL;
 		notify(evt);
@@ -931,6 +952,7 @@ public:
 				m_imgWindow[i].SetDarkBackgroundEnabled(s_bDarkBackgroundEnabled);
 			}
 
+			FollowView();
 			Event evt;
 			evt.eventType = NEW;
 			notify(evt);
@@ -966,6 +988,7 @@ public:
 				m_imgWindow[i].SetDarkBackgroundEnabled(s_bDarkBackgroundEnabled);
 			}
 
+			FollowView();
 			Event evt;
 			evt.eventType = OPEN;
 			notify(evt);
@@ -1535,6 +1558,7 @@ private:
 	void OnSize(UINT nType, int cx, int cy)
 	{
 		ApplySplitterRatio();
+		ScheduleFollowView();
 	}
 	
 	void OnKeyDown(UINT nChar, UINT nRepCnt, UINT nFlags)
@@ -1604,6 +1628,7 @@ private:
 
 	void OnDestroy()
 	{
+		KillTimer(m_hWnd, FOLLOW_VIEW_TIMER);
 		for (int i = 0; i < m_nImages; ++i)
 		{
 			if (m_ChildWndProc[i])
@@ -1647,6 +1672,11 @@ private:
 			break;
 		case WM_TIMER:
 		{
+			if (wParam == FOLLOW_VIEW_TIMER)
+			{
+				FollowView();
+				break;
+			}
 			auto now = std::chrono::system_clock::now();
 			auto tse = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch());
 			if (m_timerNext.count() == 0 || tse >= m_timerNext)
@@ -1697,9 +1727,9 @@ private:
 	RECT ConvertToRealRect(int pane, const RECT& rc, bool clamp = true) const
 	{
 		Point<int> ptRealStart, ptRealEnd;
-		m_buffer.ConvertToRealPos(pane, rc.left, rc.top,
+		m_buffer.ConvertToRealEdgePos(pane, rc.left, rc.top,
 			ptRealStart.x, ptRealStart.y, clamp);
-		m_buffer.ConvertToRealPos(pane, rc.right, rc.bottom,
+		m_buffer.ConvertToRealEdgePos(pane, rc.right, rc.bottom,
 			ptRealEnd.x, ptRealEnd.y, clamp);
 		return { ptRealStart.x, ptRealStart.y, ptRealEnd.x, ptRealEnd.y };
 	}
@@ -1884,12 +1914,14 @@ private:
 			RECT rc = GetPreprocessedImageRect(evt.pane);
 			int width = m_buffer.GetImageWidth(evt.pane);
 			int height = m_buffer.GetImageHeight(evt.pane);
+			double scaleX, scaleY;
+			m_buffer.GetImageScale(evt.pane, scaleX, scaleY);
 			if (m_draggingModeCurrent == DRAGGING_MODE::RESIZE_WIDTH || 
 			    m_draggingModeCurrent == DRAGGING_MODE::RESIZE_BOTH)
-				width += pt.x - rc.right;
+				width += static_cast<int>(std::lround((pt.x - rc.right) / scaleX));
 			if (m_draggingModeCurrent == DRAGGING_MODE::RESIZE_HEIGHT || 
 			    m_draggingModeCurrent == DRAGGING_MODE::RESIZE_BOTH)
-				height += pt.y - rc.bottom;
+				height += static_cast<int>(std::lround((pt.y - rc.bottom) / scaleY));
 			if (width > 0 && height > 0)
 			{
 				m_buffer.Resize(evt.pane, width, height);
@@ -2080,8 +2112,49 @@ private:
 				if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL)
 					m_imgWindow[j].ScrollTo2(ptLP.x, ptLP.y, ptDP.x, ptDP.y);
 			}
+			ScheduleFollowView();
 			break;
 		}
+	}
+
+	/**
+	 * @brief Lines the images up at the middle of the view after it has changed, if an image follows
+	 * the view (see CImgDiffBuffer::IsFollowingView()). Lining up compares the images again: where that
+	 * is quick, the images line up at every step of a scroll, otherwise once it has paused for
+	 * FOLLOW_VIEW_DELAY ms.
+	 */
+	void ScheduleFollowView()
+	{
+		if (!m_hWnd || !m_buffer.IsFollowingView())
+			return;
+		if (m_followViewAtOnce)
+			FollowView();
+		else
+			SetTimer(m_hWnd, FOLLOW_VIEW_TIMER, FOLLOW_VIEW_DELAY, NULL);
+	}
+
+	void FollowView()
+	{
+		if (!m_hWnd)
+			return;
+		KillTimer(m_hWnd, FOLLOW_VIEW_TIMER);
+		if (!m_buffer.IsFollowingView())
+			return;
+		// the middle of the part of the canvas that is in view
+		RECT rc;
+		GetClientRect(m_imgWindow[0].GetHWND(), &rc);
+		const POINT lt = m_imgWindow[0].ConvertDPtoLP(rc.left, rc.top);
+		const POINT rb = m_imgWindow[0].ConvertDPtoLP(rc.right, rc.bottom);
+		const int width = m_buffer.GetDiffImageWidth(), height = m_buffer.GetDiffImageHeight();
+		const auto start = std::chrono::steady_clock::now();
+		if (!m_buffer.SetFollowPoint(
+				((std::max)(static_cast<int>(lt.x), 0) + (std::min)(static_cast<int>(rb.x), width)) / 2,
+				((std::max)(static_cast<int>(lt.y), 0) + (std::min)(static_cast<int>(rb.y), height)) / 2))
+			return;
+		m_followViewAtOnce = std::chrono::steady_clock::now() - start <= std::chrono::milliseconds(FOLLOW_VIEW_AT_ONCE);
+		if (m_buffer.GetDiffImageWidth() != width || m_buffer.GetDiffImageHeight() != height)
+			UpdateScrollBars();
+		Invalidate();
 	}
 
 	static LRESULT CALLBACK ChildWndProc(HWND hwnd, UINT iMsg, WPARAM wParam, LPARAM lParam)
@@ -2187,6 +2260,7 @@ private:
 	std::unique_ptr<ocr::COcr> m_pOcr;
 	std::chrono::milliseconds m_timerPrev;
 	std::chrono::milliseconds m_timerNext;
+	bool m_followViewAtOnce = true; // whether lining the images up last took less than FOLLOW_VIEW_AT_ONCE
 	double m_requestedSplitterRatios[2];
 	double m_splitterRatios[2];
 	inline static bool s_bDarkBackgroundEnabled = false;
