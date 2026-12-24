@@ -38,8 +38,8 @@
  *
  * The network works on brightness only: seven convolutions of 3 x 3 pixels, the inner ones with
  * 16 values per pixel, and the last one gives the brightness of the 2 x 2 pixels that a pixel
- * becomes. Outside the image every value is 0, as in the network's training. The image is
- * computed in tiles that fit the processor's cache, on all processors.
+ * becomes. Outside the image every value is 0. The image is computed in tiles that fit the
+ * processor's cache, on all processors.
  */
 class ArtCnn
 {
