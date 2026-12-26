@@ -1763,10 +1763,27 @@ private:
 
 	void ChildWnd_OnKeyDown(HWND hwnd, const Event& evt)
 	{
-		if (evt.keycode == VK_ESCAPE)
+		switch (evt.keycode)
+		{
+		case VK_ESCAPE:
 			Cancel();
-		else if (evt.keycode == VK_RETURN)
+			break;
+		case VK_RETURN:
 			PasteAndDeleteOverlappedImage(evt.pane);
+			break;
+		case VK_LEFT:
+		case VK_RIGHT:
+		case VK_UP:
+		case VK_DOWN:
+		{
+			// The same with and without Shift
+			const int m = GetAsyncKeyState(VK_CONTROL) < 0 ? 8 : 1;
+			const int dx = (-(evt.keycode == VK_LEFT) + (evt.keycode == VK_RIGHT)) * m;
+			const int dy = (-(evt.keycode == VK_UP) + (evt.keycode == VK_DOWN)) * m;
+			AddImageOffset(evt.pane, dx, dy);
+			break;
+		}
+		}
 	}
 
 	void ChildWnd_OnLButtonDown(HWND hwnd, const Event& evt)
