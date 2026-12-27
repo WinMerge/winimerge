@@ -1542,8 +1542,7 @@ public:
 			m_offset[i].x = offset[i].x - minx;
 			m_offset[i].y = offset[i].y - miny;
 		}
-		CompareImages();
-		RefreshImages();
+		ComparePreprocessedImages();
 	}
 
 	bool ConvertToRealPos(int pane, int x, int y, int& rx, int& ry, bool clamp = true) const
