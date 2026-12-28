@@ -423,6 +423,8 @@
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ClInclude Include="BrowserResize.hpp" />
+    <ClInclude Include="FittedFilter.hpp" />
     <ClInclude Include="ImgConverter.hpp" />
     <ClInclude Include="ImgDiffBuffer.hpp" />
     <ClInclude Include="ImgMergeBuffer.hpp" />
