@@ -21,6 +21,8 @@
 #include "ImgConverter.hpp"
 #include "Diff.hpp"
 #include "ArtCnn.hpp"
+#include "BrowserResize.hpp"
+#include "FittedFilter.hpp"
 #include <string>
 #include <algorithm>
 #include <cstdio>
@@ -2490,12 +2492,22 @@ protected:
 	};
 
 	// Filters that are not among FreeImage's
-	static constexpr int RESAMPLE_AREA = -2;
-	static constexpr int RESAMPLE_POINT_CENTER = -3;
-	static constexpr int RESAMPLE_POINT_CORNER = -4;
-	static constexpr int RESAMPLE_LINEAR_LIGHT = -5;
-	static constexpr int RESAMPLE_POINT_CENTER_DOWN = -6;
-	static constexpr int RESAMPLE_ARTCNN = -7;
+	enum
+	{
+		RESAMPLE_AREA = -20,
+		RESAMPLE_LINEAR_LIGHT,
+		RESAMPLE_POINT_CENTER,          // see ResizeImagePoint()
+		RESAMPLE_POINT_CENTER_DOWN,
+		RESAMPLE_POINT_CORNER,
+		RESAMPLE_POINT_END,
+		RESAMPLE_BROWSER_PAGE,          // see BrowserResize, in the order of its Way
+		RESAMPLE_BROWSER_CANVAS,
+		RESAMPLE_BROWSER_BITMAP,
+		RESAMPLE_BROWSER_STEPS,
+		RESAMPLE_FITTED,                // see FittedFilter
+		RESAMPLE_FITTED_THUMBNAIL,      // the same, after taking single pixels at 4 times the size
+		RESAMPLE_ARTCNN
+	};
 
 	struct ScaledImage
 	{
@@ -2508,6 +2520,7 @@ protected:
 		double scaleX = 1.0;       // width / srcWidth
 		double scaleY = 1.0;       // height / srcHeight
 		int filter = -1;           // the filter matched for matchedWidth x matchedHeight
+		FittedFilter fitted;       // the filter itself when that is a RESAMPLE_FITTED one
 		unsigned matchedWidth = 0;
 		unsigned matchedHeight = 0;
 	};
@@ -2731,9 +2744,10 @@ protected:
 
 	/**
 	 * @brief Shrinks a 32-bit image by taking one source pixel for each destination pixel, without any
-	 * averaging: the one under the destination pixel's center or under its top left corner (OpenCV's
-	 * INTER_NEAREST). Where the center lies between two source pixels, as in both directions at 1:2,
-	 * Pillow's NEAREST takes the right or lower one and ImageMagick's -sample the left or upper one
+	 * averaging: the one under the destination pixel's center, under its top left corner (OpenCV's
+	 * INTER_NEAREST) or under its bottom right one (the nearest neighbor of Windows Imaging Component).
+	 * Where the center lies between two source pixels, as in both directions at 1:2, Pillow's NEAREST
+	 * takes the right or lower one and ImageMagick's -sample the left or upper one
 	 * (RESAMPLE_POINT_CENTER_DOWN).
 	 */
 	static bool ResizeImagePoint(const Image& src, Image& dst, unsigned width, unsigned height, int filter)
@@ -2743,8 +2757,9 @@ protected:
 			return false;
 		const auto sourcePos = [filter](unsigned pos, std::uint64_t srcSize, unsigned dstSize)
 		{
-			const std::uint64_t twicePos = 2ULL * pos + (filter == RESAMPLE_POINT_CORNER ? 0 : 1);
-			return static_cast<unsigned>((twicePos * srcSize - (filter == RESAMPLE_POINT_CENTER_DOWN ? 1 : 0)) / (2ULL * dstSize));
+			const std::uint64_t twicePos = 2ULL * pos + (filter == RESAMPLE_POINT_CORNER ? 0 : filter == RESAMPLE_POINT_END ? 2 : 1);
+			const bool down = filter == RESAMPLE_POINT_CENTER_DOWN || filter == RESAMPLE_POINT_END;
+			return static_cast<unsigned>((twicePos * srcSize - (down ? 1 : 0)) / (2ULL * dstSize));
 		};
 		dst.setSize(width, height);
 		for (unsigned y = 0; y < height; ++y)
@@ -2844,11 +2859,11 @@ protected:
 	/**
 	 * @brief Resizes src to width x height with the filter whose result is closest to ref.
 	 *
-	 * A smaller copy is usually made by a site or program that resamples with one of the common
-	 * filters (area averaging, bilinear, Mitchell, Catmull-Rom = "bicubic" in Pillow and libvips,
-	 * Lanczos3, also in linear light) or takes single pixels. Shrinking the larger image with the
-	 * same filter reproduces the copy almost exactly, so only real changes (and compression noise)
-	 * remain as differences.
+	 * A smaller copy is usually made by a site or program that resamples it. Shrinking the larger
+	 * image the same way reproduces the copy almost exactly, so only real changes (and compression
+	 * noise) remain as differences. Tried are the common filters (area averaging, bilinear, Mitchell,
+	 * Catmull-Rom = "bicubic" in Pillow and libvips, Lanczos3, also in linear light), taking single
+	 * pixels, and what browsers do. When none of them explains the copy, its filter is worked out from the images.
 	 *
 	 * Enlarging the smaller image is the same in reverse: when the larger one was only enlarged from
 	 * it with a common filter, hardly any difference remains, which tells it from a real larger
@@ -2857,7 +2872,7 @@ protected:
 	 *
 	 * When ref has another size (the aspect ratios differ), Catmull-Rom shrinks and ArtCNN enlarges.
 	 */
-	static bool ResizeImageMatching(const Image& src, Image& dst, unsigned width, unsigned height, const Image *ref, int& chosen)
+	static bool ResizeImageMatching(const Image& src, Image& dst, unsigned width, unsigned height, const Image *ref, int& chosen, FittedFilter& fitted)
 	{
 		const bool up = width > src.width() || height > src.height();
 		chosen = up ? RESAMPLE_ARTCNN : FILTER_CATMULLROM;
@@ -2866,7 +2881,9 @@ protected:
 		// ArtCNN comes last: see below
 		static const std::vector<int> enlargers = { FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3, RESAMPLE_ARTCNN };
 		static const std::vector<int> shrinkers = { FILTER_BOX, FILTER_BILINEAR, FILTER_BICUBIC, FILTER_CATMULLROM, FILTER_LANCZOS3,
-			RESAMPLE_AREA, RESAMPLE_POINT_CENTER, RESAMPLE_POINT_CENTER_DOWN, RESAMPLE_POINT_CORNER, RESAMPLE_LINEAR_LIGHT };
+			RESAMPLE_AREA, RESAMPLE_LINEAR_LIGHT,
+			RESAMPLE_POINT_CENTER, RESAMPLE_POINT_CENTER_DOWN, RESAMPLE_POINT_CORNER, RESAMPLE_POINT_END,
+			RESAMPLE_BROWSER_PAGE, RESAMPLE_BROWSER_CANVAS, RESAMPLE_BROWSER_BITMAP, RESAMPLE_BROWSER_STEPS };
 		const std::vector<int>& filters = up ? enlargers : shrinkers;
 		const size_t count = filters.size();
 		std::vector<Image> resized(count);
@@ -2889,29 +2906,68 @@ protected:
 			return false;
 		chosen = filters[best];
 		dst.getFipImage()->swap(*resized[best].getFipImage());
+		// Below this, the copy is explained but for rounding
+		if (up || diff[best] < 0.1)
+			return true;
+		for (int filter : { RESAMPLE_FITTED, RESAMPLE_FITTED_THUMBNAIL })
+		{
+			Image points, made;
+			if (filter == RESAMPLE_FITTED_THUMBNAIL && !ResizeImageThumbnailPoints(src, points, width, height))
+				break;
+			FittedFilter fit;
+			if (!fit.Fit(filter == RESAMPLE_FITTED ? src : points, *ref) || !ResizeImageWith(src, made, width, height, filter, fit))
+				continue;
+			const double d = MeanAbsoluteDifference(made, *ref);
+			if (d >= 0.95 * diff[best])
+				continue;
+			diff[best] = d;
+			chosen = filter;
+			fitted = fit;
+			dst.getFipImage()->swap(*made.getFipImage());
+		}
 		return true;
 	}
 
 	/**
 	 * @brief Resamples with one of FreeImage's filters or a RESAMPLE_* one.
 	 */
-	static bool ResizeImageWith(const Image& src, Image& dst, unsigned width, unsigned height, int filter)
+	static bool ResizeImageWith(const Image& src, Image& dst, unsigned width, unsigned height, int filter, const FittedFilter& fitted = FittedFilter())
 	{
+		Image points;
 		switch (filter)
 		{
 		case RESAMPLE_AREA:
 			return ResizeImageArea(src, dst, width, height);
+		case RESAMPLE_LINEAR_LIGHT:
+			return ResizeImageLinearLight(src, dst, width, height);
 		case RESAMPLE_POINT_CENTER:
 		case RESAMPLE_POINT_CENTER_DOWN:
 		case RESAMPLE_POINT_CORNER:
+		case RESAMPLE_POINT_END:
 			return ResizeImagePoint(src, dst, width, height, filter);
-		case RESAMPLE_LINEAR_LIGHT:
-			return ResizeImageLinearLight(src, dst, width, height);
 		case RESAMPLE_ARTCNN:
 			return ResizeImageArtCnn(src, dst, width, height);
+		case RESAMPLE_BROWSER_PAGE:
+		case RESAMPLE_BROWSER_CANVAS:
+		case RESAMPLE_BROWSER_BITMAP:
+		case RESAMPLE_BROWSER_STEPS:
+			return BrowserResize::Resize(src, dst, width, height, static_cast<BrowserResize::Way>(filter - RESAMPLE_BROWSER_PAGE));
+		case RESAMPLE_FITTED:
+			return fitted.Resize(src, dst, width, height);
+		case RESAMPLE_FITTED_THUMBNAIL:
+			return ResizeImageThumbnailPoints(src, points, width, height) && fitted.Resize(points, dst, width, height);
 		default:
 			return ResizeImage(src, dst, width, height, static_cast<FREE_IMAGE_FILTER>(filter));
 		}
+	}
+
+	/**
+	 * @brief The first step of ImageMagick's -thumbnail: it takes single pixels at 4 times the size of
+	 * the thumbnail, when the image is larger than that, and filters only those.
+	 */
+	static bool ResizeImageThumbnailPoints(const Image& src, Image& dst, unsigned width, unsigned height)
+	{
+		return src.width() / 4 >= width && src.height() / 4 >= height && ResizeImagePoint(src, dst, width * 4, height * 4, RESAMPLE_POINT_CENTER_DOWN);
 	}
 
 	/**
@@ -2969,12 +3025,12 @@ protected:
 						for (int j = 0; j < m_nImages && !ref; ++j)
 							if (j != i && m_imgOrig32[j].width() == refWidth && m_imgOrig32[j].height() == refHeight)
 								ref = &m_imgOrig32[j];
-						resized = ResizeImageMatching(m_imgOrig32[i], scaled.image, tw, th, ref, scaled.filter);
+						resized = ResizeImageMatching(m_imgOrig32[i], scaled.image, tw, th, ref, scaled.filter, scaled.fitted);
 						scaled.matchedWidth = tw;
 						scaled.matchedHeight = th;
 					}
 					else
-						resized = ResizeImageWith(m_imgOrig32[i], scaled.image, tw, th, scaled.filter);
+						resized = ResizeImageWith(m_imgOrig32[i], scaled.image, tw, th, scaled.filter, scaled.fitted);
 				}
 				else
 					resized = ResizeImage(m_imgOrig32[i], scaled.image, tw, th, FILTER_BOX);
