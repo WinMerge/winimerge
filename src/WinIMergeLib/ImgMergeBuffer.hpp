@@ -303,13 +303,13 @@ public:
 					break;
 				}
 
-				if (srcPane >= 0)
+				if (srcPane >= 0 && !IsInConflictingLines(diffIndex))
 				{
 					copies.push_back({ diffIndex, srcPane });
 					++nMerged;
 				}
 			}
-			CopyDiffsInternal(copies, dstPane);
+			CopyDiffsInternal(copies, dstPane, true);
 		}
 
 		Image *newbitmap = new Image(m_imgOrig32[dstPane]);
@@ -594,7 +594,19 @@ protected:
 		int srcPane;
 	};
 
-	void CopyDiffsInternal(const std::vector<DiffCopy>& copies, int dstPane)
+	bool IsInConflictingLines(int diffIndex) const
+	{
+		if (m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_NONE)
+			return false;
+		const bool vertical = m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_VERTICAL;
+		const Rect<int>& rc = m_diffInfos[diffIndex].rc;
+		const int begin = (vertical ? rc.top : rc.left) * static_cast<int>(m_diffBlockSize);
+		const int end = (vertical ? rc.bottom : rc.right) * static_cast<int>(m_diffBlockSize);
+		return std::any_of(m_lineDiffInfos.cbegin(), m_lineDiffInfos.cend(), [begin, end](const LineDiffInfo& l)
+			{ return l.op == OP_DIFF && (l.dend[0] != l.dend[1] || l.dend[1] != l.dend[2]) && begin <= l.dendmax && end > l.dbegin; });
+	}
+
+	void CopyDiffsInternal(const std::vector<DiffCopy>& copies, int dstPane, bool merge = false)
 	{
 		assert(m_temporarilyTransformed);
 		const bool aligned = std::all_of(std::begin(m_offset), std::end(m_offset), [](auto& pt) { return pt.x == 0 && pt.y == 0; });
@@ -604,7 +616,7 @@ protected:
 		for (const auto& copy : copies)
 			CopyDiffPixels(copy.diffIndex, copy.srcPane, dstPane);
 		if (aligned)
-			InsertOrDeleteLines(copies, dstPane);
+			InsertOrDeleteLines(copies, dstPane, merge);
 	}
 
 	/// Enlarges the destination image so that it holds all of the differences to be copied into it
@@ -699,7 +711,7 @@ protected:
 
 	/// Gives the destination image the lines (rows or columns) of the source image in each group of lines
 	/// that differs, where the copied differences cover the whole group
-	void InsertOrDeleteLines(const std::vector<DiffCopy>& copies, int dstPane)
+	void InsertOrDeleteLines(const std::vector<DiffCopy>& copies, int dstPane, bool merge)
 	{
 		if (m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_NONE)
 			return;
@@ -710,6 +722,18 @@ protected:
 		{
 			// several differences can lie in the same lines, side by side or one below the other
 			int srcPane = -1;
+			// when merging, the group of lines itself tells which image has changed
+			if (merge)
+			{
+				if (it->op == OP_1STONLY && dstPane == 1)
+					srcPane = 0;
+				else if (it->op == OP_3RDONLY && dstPane == 1)
+					srcPane = 2;
+				else if (it->op == OP_2NDONLY && dstPane != 1)
+					srcPane = 1;
+				else
+					continue;
+			}
 			int begin = INT_MAX;
 			int end = 0;
 			for (const auto& copy : copies)
