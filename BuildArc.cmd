@@ -27,7 +27,7 @@ copy Build\%1\Release\WinIMerge\WinIMergeLib.dll "%DISTDIR%\%1\WinIMerge\"
 copy Build\%1\Release\WinIMerge\cidiff.exe "%DISTDIR%\%1\WinIMerge\"
 call :GET_EXE_VERSION %~dp0Build\%1\Release\WinIMerge\WinIMerge.exe
 copy GPL.txt "%DISTDIR%\%1\WinIMerge"
-copy freeimage-license-gplv2.txt "%DISTDIR%\%1\WinIMerge"
+copy *-license-*.txt "%DISTDIR%\%1\WinIMerge"
 copy "%InstallDir%\VC\Redist\MSVC\14.16.27012\%1\Microsoft.VC141.OpenMP\vcomp140.dll" "%DISTDIR%\%1\WinIMerge\"
 
 7z.exe a -tzip "%DISTDIR%\winimerge-%EXE_VERSION%-%1.zip" "%DISTDIR%\%1\WinIMerge"
