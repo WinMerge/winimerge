@@ -34,6 +34,11 @@
 #define IDS_OVERLAY_MODE_ALPHA_ANIMATION 146
 #define IDS_ZOOM                        147
 #define IDS_PAGE                        148
+#define IDS_SIZE_MATCHING_GROUP         149
+#define IDS_SIZE_MATCHING_MODE_NONE     150
+#define IDS_SIZE_MATCHING_MODE_UP_NEAREST_INTEGER 151
+#define IDS_SIZE_MATCHING_MODE_UP_SMOOTH 152
+#define IDS_SIZE_MATCHING_MODE_DOWN_MATCHED 153
 #define IDC_DIFF_GROUP                  1000
 #define IDC_DIFF_HIGHLIGHT              1001
 #define IDC_DIFF_BLINK                  1002
@@ -60,6 +65,8 @@
 #define IDC_PAGE_EDIT                   1023
 #define IDC_OVERLAY_GROUP               1024
 #define IDC_VIEW_GROUP                  1025
+#define IDC_SIZE_MATCHING_GROUP         1026
+#define IDC_SIZE_MATCHING_MODE          1027
 #define ID_VIEW_ZOOM_25                 32780
 #define ID_VIEW_ZOOM_50                 32781
 #define ID_VIEW_ZOOM_100                32782
@@ -149,7 +156,7 @@
 #define _APS_NO_MFC                     1
 #define _APS_NEXT_RESOURCE_VALUE        142
 #define _APS_NEXT_COMMAND_VALUE         32872
-#define _APS_NEXT_CONTROL_VALUE         1026
+#define _APS_NEXT_CONTROL_VALUE         1028
 #define _APS_NEXT_SYMED_VALUE           111
 #endif
 #endif

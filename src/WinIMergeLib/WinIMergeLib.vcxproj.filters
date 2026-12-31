@@ -30,6 +30,12 @@
     <ClInclude Include="ImgWindow.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="BrowserResize.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="FittedFilter.hpp">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="ImgDiffBuffer.hpp">
       <Filter>Header Files</Filter>
     </ClInclude>

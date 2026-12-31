@@ -22,8 +22,8 @@
 
 struct UndoRecord
 {
-	UndoRecord(int pane, Image *oldbitmap, Image *newbitmap, const int modcountnew[3]) : 
-		pane(pane), oldbitmap(oldbitmap), newbitmap(newbitmap)
+	UndoRecord(int pane, Image *oldbitmap, Image *newbitmap, const int modcountnew[3], int dx, int dy) : 
+		pane(pane), oldbitmap(oldbitmap), newbitmap(newbitmap), dx(dx), dy(dy)
 	{
 		for (int i = 0; i < 3; ++i)
 			modcount[i] = modcountnew[i];
@@ -31,6 +31,7 @@ struct UndoRecord
 	int pane;
 	int modcount[3];
 	Image *oldbitmap, *newbitmap;
+	int dx, dy; // how far the edit moved the image on the canvas (a copy that enlarged it to the left or top)
 };
 
 struct UndoRecords
@@ -45,7 +46,7 @@ struct UndoRecords
 		clear();
 	}
 
-	void push_back(int pane, Image *oldbitmap, Image *newbitmap)
+	void push_back(int pane, Image *oldbitmap, Image *newbitmap, int dx = 0, int dy = 0)
 	{
 		++m_currentUndoBufIndex;
 		while (m_currentUndoBufIndex < static_cast<int>(m_undoBuf.size()))
@@ -56,7 +57,7 @@ struct UndoRecords
 			m_undoBuf.pop_back();
 		}
 		++m_modcount[pane];
-		m_undoBuf.push_back(UndoRecord(pane, oldbitmap, newbitmap, m_modcount));
+		m_undoBuf.push_back(UndoRecord(pane, oldbitmap, newbitmap, m_modcount, dx, dy));
 	}
 
 	const UndoRecord& undo()
@@ -220,12 +221,13 @@ public:
 			return;
 		if (diffIndex < 0 || diffIndex >= m_diffCount)
 			return;
-		if (m_bRO[dstPane])
+		if (m_bRO[dstPane] || !CanCopyDiffTo(dstPane))
 			return;
 		if (srcPane == dstPane)
 			return;
 
 		Image *oldbitmap = new Image(m_imgOrig32[dstPane]);
+		const Point<unsigned> oldOffset = m_offset[dstPane];
 
 		{
 			TemporaryTransformation tmp(*this);
@@ -233,7 +235,7 @@ public:
 		}
 
 		Image *newbitmap = new Image(m_imgOrig32[dstPane]);
-		m_undoRecords.push_back(dstPane, oldbitmap, newbitmap);
+		PushUndoRecord(dstPane, oldbitmap, newbitmap, oldOffset);
 		CompareImages();
 	}
 
@@ -243,12 +245,13 @@ public:
 			return;
 		if (dstPane < 0 || dstPane >= m_nImages)
 			return;
-		if (m_bRO[dstPane])
+		if (m_bRO[dstPane] || !CanCopyDiffTo(dstPane))
 			return;
 		if (srcPane == dstPane)
 			return;
 
 		Image *oldbitmap = new Image(m_imgOrig32[dstPane]);
+		const Point<unsigned> oldOffset = m_offset[dstPane];
 
 		{
 			TemporaryTransformation tmp(*this);
@@ -259,7 +262,7 @@ public:
 		}
 
 		Image *newbitmap = new Image(m_imgOrig32[dstPane]);
-		m_undoRecords.push_back(dstPane, oldbitmap, newbitmap);
+		PushUndoRecord(dstPane, oldbitmap, newbitmap, oldOffset);
 		CompareImages();
 	}
 
@@ -267,10 +270,11 @@ public:
 	{
 		if (dstPane < 0 || dstPane >= m_nImages)
 			return 0;
-		if (m_bRO[dstPane])
+		if (m_bRO[dstPane] || !CanCopyDiffTo(dstPane))
 			return 0;
 
 		Image *oldbitmap = new Image(m_imgOrig32[dstPane]);
+		const Point<unsigned> oldOffset = m_offset[dstPane];
 		int nMerged = 0;
 		{
 			TemporaryTransformation tmp(*this);
@@ -313,7 +317,7 @@ public:
 		}
 
 		Image *newbitmap = new Image(m_imgOrig32[dstPane]);
-		m_undoRecords.push_back(dstPane, oldbitmap, newbitmap);
+		PushUndoRecord(dstPane, oldbitmap, newbitmap, oldOffset);
 		CompareImages();
 
 		return nMerged;
@@ -378,6 +382,7 @@ public:
 			return false;
 		const UndoRecord& rec = m_undoRecords.undo();
 		m_imgOrig32[rec.pane] = *rec.oldbitmap;
+		MoveImage(rec.pane, -rec.dx, -rec.dy);
 		CompareImages();
 		return true;
 	}
@@ -388,6 +393,7 @@ public:
 			return false;
 		const UndoRecord& rec = m_undoRecords.redo();
 		m_imgOrig32[rec.pane] = *rec.newbitmap;
+		MoveImage(rec.pane, rec.dx, rec.dy);
 		CompareImages();
 		return true;
 	}
@@ -588,6 +594,39 @@ protected:
 				image.scanLine(i - y) + (left - x) * 4, (right - left) * 4);
 	}
 
+	void PushUndoRecord(int pane, Image *oldbitmap, Image *newbitmap, const Point<unsigned>& oldOffset)
+	{
+		m_undoRecords.push_back(pane, oldbitmap, newbitmap,
+			static_cast<int>(m_offset[pane].x) - static_cast<int>(oldOffset.x),
+			static_cast<int>(m_offset[pane].y) - static_cast<int>(oldOffset.y));
+	}
+
+	/**
+	 * @brief Moves the image of a pane by (dx, dy) on the canvas (undoing or redoing a copy that
+	 * enlarged it to the left or top) and keeps the smallest offset at 0.
+	 */
+	void MoveImage(int pane, int dx, int dy)
+	{
+		if (dx == 0 && dy == 0)
+			return;
+		Point<int> offset[3];
+		int minx = INT_MAX, miny = INT_MAX;
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			offset[i].x = static_cast<int>(m_offset[i].x) + (i == pane ? dx : 0);
+			offset[i].y = static_cast<int>(m_offset[i].y) + (i == pane ? dy : 0);
+			minx = (std::min)(minx, offset[i].x);
+			miny = (std::min)(miny, offset[i].y);
+		}
+		for (int i = 0; i < m_nImages; ++i)
+		{
+			m_offset[i].x = offset[i].x - minx;
+			m_offset[i].y = offset[i].y - miny;
+		}
+		m_followOffset[pane].x += dx;
+		m_followOffset[pane].y += dy;
+	}
+
 	struct DiffCopy
 	{
 		int diffIndex;
@@ -649,13 +688,16 @@ protected:
 			dsx += xmax - (m_imgPreprocessed[dstPane].width()  + m_offset[dstPane].x - 1);
 		if (ymax >= m_imgPreprocessed[dstPane].height() + m_offset[dstPane].y)
 			dsy += ymax - (m_imgPreprocessed[dstPane].height() + m_offset[dstPane].y - 1);
-		if (dsx > 0 || dsy > 0)
+		if ((dsx > 0 || dsy > 0) && !IsImageScaled(dstPane))
 		{
+			// (a scaled image is not enlarged; only the pixels that map into it are copied)
 			Image imgTemp = m_imgOrig32[dstPane];
 			m_imgOrig32[dstPane].setSize(m_imgOrig32[dstPane].width() + dsx, m_imgOrig32[dstPane].height() + dsy);
 			m_imgOrig32[dstPane].pasteSubImage(imgTemp, ox, oy);
 			m_offset[dstPane].x -= ox;
 			m_offset[dstPane].y -= oy;
+			m_followOffset[dstPane].x -= ox;
+			m_followOffset[dstPane].y -= oy;
 		}
 	}
 
@@ -663,6 +705,9 @@ protected:
 	{
 		const Rect<int>& rc = m_diffInfos[diffIndex].rc;
 
+		// copy the pixels the source pane shows (its scaled image, if it is scaled) into the
+		// original pixels of the destination that they stand for
+		const Image& imgSrc = GetShownImage(srcPane);
 		for (unsigned y = rc.top * m_diffBlockSize; y < rc.bottom * m_diffBlockSize; y += m_diffBlockSize)
 		{
 			for (unsigned x = rc.left * m_diffBlockSize; x < rc.right * m_diffBlockSize; x += m_diffBlockSize)
@@ -673,14 +718,17 @@ protected:
 					{
 						for (unsigned j = 0; j < m_diffBlockSize; ++j)
 						{
-							int rsx, rsy;
-							if (ConvertToRealPos(srcPane, x + j, y + i, rsx, rsy))
+							int ssx, ssy;
+							if (ConvertToScaledPos(srcPane, x + j, y + i, ssx, ssy))
 							{
-								int rdx, rdy;
-								bool inside = ConvertToRealPos(dstPane, x + j, y + i, rdx, rdy, false);
-								bool extendsImage =
+								int sdx, sdy;
+								bool inside = ConvertToScaledPos(dstPane, x + j, y + i, sdx, sdy, false);
+								// an unscaled destination was enlarged above, so the positions right of or below
+								// its previous size are copied too, except the ghost lines of
+								// insertion/deletion detection; a scaled one is never enlarged
+								bool extendsImage = !IsImageScaled(dstPane) && (
 									x + j >= m_offset[dstPane].x + m_imgPreprocessed[dstPane].width() ||
-									y + i >= m_offset[dstPane].y + m_imgPreprocessed[dstPane].height();
+									y + i >= m_offset[dstPane].y + m_imgPreprocessed[dstPane].height());
 								bool ghostLine = false;
 								if (!inside && extendsImage && m_insertionDeletionDetectionMode != INSERTION_DELETION_DETECTION_NONE)
 								{
@@ -693,13 +741,19 @@ protected:
 											return lineDiff.dend[dstPane] < pos && pos <= lineDiff.dendmax;
 										});
 								}
-								if ((inside || extendsImage) && !ghostLine && rdx >= 0 && rdy >= 0 &&
-									rdx < static_cast<int>(m_imgOrig32[dstPane].width()) &&
-									rdy < static_cast<int>(m_imgOrig32[dstPane].height()))
+								if ((inside || extendsImage) && !ghostLine && sdx >= 0 && sdy >= 0 &&
+									(IsImageScaled(dstPane) || (sdx < static_cast<int>(m_imgOrig32[dstPane].width()) &&
+										sdy < static_cast<int>(m_imgOrig32[dstPane].height()))))
 								{
-									const unsigned char* scanline_src = m_imgOrig32[srcPane].scanLine(rsy);
-									unsigned char* scanline_dst = m_imgOrig32[dstPane].scanLine(rdy);
-									memcpy(&scanline_dst[rdx * 4], &scanline_src[rsx * 4], 4);
+									const unsigned char* pixel_src = &imgSrc.scanLine(ssy)[ssx * 4];
+									int rdx0, rdy0, rdx1, rdy1;
+									ScaledToRealPixels(dstPane, sdx, sdy, rdx0, rdy0, rdx1, rdy1);
+									for (int rdy = rdy0; rdy < rdy1; ++rdy)
+									{
+										unsigned char* scanline_dst = m_imgOrig32[dstPane].scanLine(rdy);
+										for (int rdx = rdx0; rdx < rdx1; ++rdx)
+											memcpy(&scanline_dst[rdx * 4], pixel_src, 4);
+									}
 								}
 							}
 						}
@@ -715,77 +769,80 @@ protected:
 	{
 		if (m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_NONE)
 			return;
-		const bool vertical = m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_VERTICAL;
-		Image& imgDst = m_imgOrig32[dstPane];
-		// from the last group to the first, so that the positions of the groups still to come stay valid
-		for (auto it = m_lineDiffInfos.crbegin(); it != m_lineDiffInfos.crend(); ++it)
-		{
-			// several differences can lie in the same lines, side by side or one below the other
-			int srcPane = -1;
-			// when merging, the group of lines itself tells which image has changed
-			if (merge)
-			{
-				if (it->op == OP_1STONLY && dstPane == 1)
-					srcPane = 0;
-				else if (it->op == OP_3RDONLY && dstPane == 1)
-					srcPane = 2;
-				else if (it->op == OP_2NDONLY && dstPane != 1)
-					srcPane = 1;
-				else
-					continue;
-			}
-			int begin = INT_MAX;
-			int end = 0;
-			for (const auto& copy : copies)
-			{
-				const Rect<int>& rc = m_diffInfos[copy.diffIndex].rc;
-				const int rcBegin = (vertical ? rc.top : rc.left) * static_cast<int>(m_diffBlockSize);
-				const int rcEnd = (vertical ? rc.bottom : rc.right) * static_cast<int>(m_diffBlockSize);
-				if (rcBegin > it->dendmax || rcEnd <= it->dbegin)
-					continue;
-				if (srcPane == -1)
-					srcPane = copy.srcPane;
-				if (srcPane == copy.srcPane)
-				{
-					begin = (std::min)(begin, rcBegin);
-					end = (std::max)(end, rcEnd);
-				}
-			}
-			if (srcPane == -1 || begin > it->dbegin || end <= it->dend[srcPane])
-				continue;
-
-			const Image& imgSrc = m_imgOrig32[srcPane];
-			const int lines = it->end[srcPane] + 1 - it->begin[srcPane];
-			const int d = it->dend[srcPane] - it->dend[dstPane];
-			if (vertical)
-			{
-				if (d > 0)
-				{
-					InsertRows(dstPane, it->end[dstPane] + 1, d);
-					const unsigned width = (std::min)(imgSrc.width(), imgDst.width());
-					for (int i = 0; i < lines; ++i)
-						memcpy(imgDst.scanLine(it->begin[dstPane] + i), imgSrc.scanLine(it->begin[srcPane] + i), width * 4);
-				}
-				else if (d < 0)
-				{
-					DeleteRows(dstPane, it->end[dstPane] + 1 + d, -d);
-				}
-			}
-			else
-			{
-				if (d > 0)
-				{
-					InsertColumns(dstPane, it->end[dstPane] + 1, d);
-					const unsigned height = (std::min)(imgSrc.height(), imgDst.height());
-					for (unsigned y = 0; y < height; ++y)
-						memcpy(imgDst.scanLine(y) + it->begin[dstPane] * 4, imgSrc.scanLine(y) + it->begin[srcPane] * 4, lines * 4);
-				}
-				else if (d < 0)
-				{
-					DeleteColumns(dstPane, it->end[dstPane] + 1 + d, -d);
-				}
-			}
-		}
+		// the line diff of scaled images is in scaled rows/columns, which cannot be inserted into the originals
+		if (IsAnyImageScaled())
+			return;
+ 		const bool vertical = m_insertionDeletionDetectionMode == INSERTION_DELETION_DETECTION_VERTICAL;
+ 		Image& imgDst = m_imgOrig32[dstPane];
+ 		// from the last group to the first, so that the positions of the groups still to come stay valid
+ 		for (auto it = m_lineDiffInfos.crbegin(); it != m_lineDiffInfos.crend(); ++it)
+  		{
+ 			// several differences can lie in the same lines, side by side or one below the other
+ 			int srcPane = -1;
+ 			// when merging, the group of lines itself tells which image has changed
+ 			if (merge)
+ 			{
+ 				if (it->op == OP_1STONLY && dstPane == 1)
+ 					srcPane = 0;
+ 				else if (it->op == OP_3RDONLY && dstPane == 1)
+ 					srcPane = 2;
+ 				else if (it->op == OP_2NDONLY && dstPane != 1)
+ 					srcPane = 1;
+ 				else
+ 					continue;
+ 			}
+ 			int begin = INT_MAX;
+ 			int end = 0;
+ 			for (const auto& copy : copies)
+  			{
+ 				const Rect<int>& rc = m_diffInfos[copy.diffIndex].rc;
+ 				const int rcBegin = (vertical ? rc.top : rc.left) * static_cast<int>(m_diffBlockSize);
+ 				const int rcEnd = (vertical ? rc.bottom : rc.right) * static_cast<int>(m_diffBlockSize);
+ 				if (rcBegin > it->dendmax || rcEnd <= it->dbegin)
+ 					continue;
+ 				if (srcPane == -1)
+ 					srcPane = copy.srcPane;
+ 				if (srcPane == copy.srcPane)
+  				{
+ 					begin = (std::min)(begin, rcBegin);
+ 					end = (std::max)(end, rcEnd);
+  				}
+  			}
+ 			if (srcPane == -1 || begin > it->dbegin || end <= it->dend[srcPane])
+ 				continue;
+ 
+ 			const Image& imgSrc = m_imgOrig32[srcPane];
+ 			const int lines = it->end[srcPane] + 1 - it->begin[srcPane];
+ 			const int d = it->dend[srcPane] - it->dend[dstPane];
+ 			if (vertical)
+  			{
+ 				if (d > 0)
+  				{
+ 					InsertRows(dstPane, it->end[dstPane] + 1, d);
+ 					const unsigned width = (std::min)(imgSrc.width(), imgDst.width());
+ 					for (int i = 0; i < lines; ++i)
+ 						memcpy(imgDst.scanLine(it->begin[dstPane] + i), imgSrc.scanLine(it->begin[srcPane] + i), width * 4);
+ 				}
+ 				else if (d < 0)
+ 				{
+ 					DeleteRows(dstPane, it->end[dstPane] + 1 + d, -d);
+ 				}
+ 			}
+ 			else
+ 			{
+ 				if (d > 0)
+ 				{
+ 					InsertColumns(dstPane, it->end[dstPane] + 1, d);
+ 					const unsigned height = (std::min)(imgSrc.height(), imgDst.height());
+ 					for (unsigned y = 0; y < height; ++y)
+ 						memcpy(imgDst.scanLine(y) + it->begin[dstPane] * 4, imgSrc.scanLine(y) + it->begin[srcPane] * 4, lines * 4);
+ 				}
+ 				else if (d < 0)
+ 				{
+ 					DeleteColumns(dstPane, it->end[dstPane] + 1 + d, -d);
+  				}
+  			}
+  		}
 	}
 
 private:
