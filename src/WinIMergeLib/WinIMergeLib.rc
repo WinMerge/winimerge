@@ -186,9 +186,9 @@ BEGIN
     IDS_PAGE                "Page:"
     IDS_SIZE_MATCHING_GROUP "Size Matching"
     IDS_SIZE_MATCHING_MODE_NONE "None"
-    IDS_SIZE_MATCHING_MODE_UP_NEAREST_INTEGER "Enlarge pixels"
-    IDS_SIZE_MATCHING_MODE_UP_SMOOTH "Enlarge soft"
-    IDS_SIZE_MATCHING_MODE_DOWN_MATCHED "Shrink"
+    IDS_SIZE_MATCHING_MODE_UP_NEAREST_INTEGER "Enlarge (Nearest)"
+    IDS_SIZE_MATCHING_MODE_UP_SMOOTH "Enlarge (Matched)"
+    IDS_SIZE_MATCHING_MODE_DOWN_MATCHED "Shrink (Matched)"
 END
 
 #endif    // English (United States) resources
