@@ -29,7 +29,11 @@
 #if defined(_M_X64) || defined(_M_IX86) || defined(__SSE2__)
 #include <emmintrin.h>
 #elif defined(_M_ARM64) || defined(__ARM_NEON)
-#include <arm_neon.h>
+#  if defined(_MSC_VER)
+#    include <arm64_neon.h>
+#  else
+#    include <arm_neon.h>
+#  endif
 #endif
 
 /**
