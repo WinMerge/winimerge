@@ -18,6 +18,7 @@
 #pragma once
 #pragma warning(disable: 4819)
 
+#include <cmath>
 #include "FreeImagePlus.h"
 #include "ParallelRows.hpp"
 #include <functional>
@@ -39,6 +40,8 @@ public:
 		, m_visibleRectangleSelection(false)
 		, m_ptOverlappedImage{}
 		, m_ptOverlappedImageCursor{}
+		, m_overlappedImageScaleX(1.0)
+		, m_overlappedImageScaleY(1.0)
 		, m_wBar{SB_BOTH}
 	{
 		memset(&m_backColor, 0xff, sizeof(m_backColor));
@@ -433,8 +436,18 @@ public:
 	RECT GetOverlappedImageRect() const
 	{
 		return { m_ptOverlappedImage.x, m_ptOverlappedImage.y,
-			static_cast<long>(m_ptOverlappedImage.x + m_fipOverlappedImage.getWidth()),
-			static_cast<long>(m_ptOverlappedImage.y + m_fipOverlappedImage.getHeight()) };
+			m_ptOverlappedImage.x + std::lround(m_fipOverlappedImage.getWidth() * m_overlappedImageScaleX),
+			m_ptOverlappedImage.y + std::lround(m_fipOverlappedImage.getHeight() * m_overlappedImageScaleY) };
+	}
+
+	/**
+	 * @brief Sets how many canvas pixels a pixel of the floating image takes up: the scale of the
+	 * pane's image, so that it looks as it will once it is pasted.
+	 */
+	void SetOverlappedImageScale(double scaleX, double scaleY)
+	{
+		m_overlappedImageScaleX = scaleX;
+		m_overlappedImageScaleY = scaleY;
 	}
 
 	void SetOverlappedImagePosition(const POINT& pt)
@@ -539,7 +552,9 @@ private:
 			if (m_fipOverlappedImage.isValid())
 			{
 				POINT pt = ConvertLPtoDP(m_ptOverlappedImage.x, m_ptOverlappedImage.y);
-				RECT rcImg = { pt.x, pt.y, pt.x + static_cast<int>(m_fipOverlappedImage.getWidth() * m_zoom), pt.y + static_cast<int>(m_fipOverlappedImage.getHeight() * m_zoom) };
+				RECT rcImg = { pt.x, pt.y,
+					pt.x + static_cast<int>(m_fipOverlappedImage.getWidth() * m_overlappedImageScaleX * m_zoom),
+					pt.y + static_cast<int>(m_fipOverlappedImage.getHeight() * m_overlappedImageScaleY * m_zoom) };
 				m_fipOverlappedImage.draw(hdcMem, rcImg);
 				DrawXorRectangle(hdcMem, rcImg.left, rcImg.top, rcImg.right - rcImg.left, rcImg.bottom - rcImg.top, 1);
 			}
@@ -848,6 +863,8 @@ private:
 	fipWinImage m_fipOverlappedImage;
 	POINT m_ptOverlappedImage;
 	POINT m_ptOverlappedImageCursor;
+	double m_overlappedImageScaleX;
+	double m_overlappedImageScaleY;
 	int m_nVScrollPos;
 	int m_nHScrollPos;
 	double m_zoom;

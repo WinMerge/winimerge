@@ -308,7 +308,7 @@ public:
 	unsigned width() const  { return image_.getWidth(); }
 	unsigned height() const { return image_.getHeight(); }
 	void clear() { image_.clear(); }
-	void setSize(int w, int h) { image_.setSize(FIT_BITMAP, w, h, 32); }
+	bool setSize(int w, int h) { return !!image_.setSize(FIT_BITMAP, w, h, 32); }
 	const fipImageEx *getImage() const { return &image_; }
 	fipImageEx *getFipImage() { return &image_; }
 	Color pixel(int x, int y) const

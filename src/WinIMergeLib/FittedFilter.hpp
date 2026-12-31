@@ -79,10 +79,13 @@ public:
 		float table[256];
 		for (int i = 0; i < 256; ++i)
 			table[i] = method.linearLight ? ToLight(static_cast<float>(i)) : static_cast<float>(i);
-		dst.setSize(width, height);
+		if (!dst.setSize(width, height))
+			return false;
 		if (method.passes == ROWS_FIRST)
 		{
-			Image between(width, src.height());
+			Image between;
+			if (!between.setSize(width, src.height()))
+				return false;
 			ForAllRows(src.height(), [&](unsigned y)
 			{
 				std::vector<float> row(static_cast<size_t>(src.width()) * 4);

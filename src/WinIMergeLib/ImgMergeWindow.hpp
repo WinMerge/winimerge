@@ -556,6 +556,8 @@ public:
 
 	void SetImageScalingMode(IMAGE_SCALING_MODE mode) override
 	{
+		// a floating image is placed by the current scales
+		CommitOverlappedImages();
 		m_buffer.SetImageScalingMode(static_cast<CImgMergeBuffer::IMAGE_SCALING_MODE>(mode));
 		UpdateScrollBars();
 		Invalidate();
@@ -830,6 +832,7 @@ public:
 		image.convertTo32Bits();
 		// on the image's top-left corner, which is not that of the canvas when the image has an offset
 		imgWindow.SetOverlappedImage(image, GetImageOffset(pane));
+		UpdateOverlappedImageScales();
 		imgWindow.Invalidate();
 		return true;
 	}
@@ -1750,8 +1753,20 @@ private:
 		RECT rcOverlapeedImage = ConvertToRealRect(pane, imgWindow.GetOverlappedImageRect(), false);
 		Image image(imgWindow.GetOverlappedImage());
 		m_buffer.PasteImage(pane, rcOverlapeedImage.left, rcOverlapeedImage.top, image);
+		// an image that has grown can change the scales
+		UpdateOverlappedImageScales();
 		UpdateScrollBars();
 		Invalidate();
+	}
+
+	void UpdateOverlappedImageScales()
+	{
+		for (int pane = 0; pane < m_nImages; ++pane)
+		{
+			double scaleX, scaleY;
+			m_buffer.GetImageScale(pane, scaleX, scaleY);
+			m_imgWindow[pane].SetOverlappedImageScale(scaleX, scaleY);
+		}
 	}
 
 	void CommitOverlappedImages()
@@ -2055,6 +2070,7 @@ private:
 				m_buffer.CopySubImage(evt.pane, rcSelectReal.left, rcSelectReal.top,
 					rcSelectReal.right, rcSelectReal.bottom, image);
 				imgWindow.DeleteRectangleSelection();
+				UpdateOverlappedImageScales();
 				imgWindow.StartDraggingOverlappedImage(*image.getFipImage(),
 					{ rcSelect.left, rcSelect.top }, pt);
 				if (!controlKeyPressed)

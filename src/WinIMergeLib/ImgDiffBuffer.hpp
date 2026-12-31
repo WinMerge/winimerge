@@ -39,6 +39,9 @@
 #include <cstdint>
 #include <future>
 #include <iterator>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 enum OP_TYPE
 {
@@ -1875,6 +1878,13 @@ protected:
 			m_imgOrig32[pane].convertTo32Bits();
 			if (m_currentDiffIndex >= 0)
 				m_currentDiffIndex = 0;
+			// the filters were matched to the previous page, and the scaled images of the
+			// other panes can depend on this one
+			for (ScaledImage& scaled : m_scaledImage)
+			{
+				scaled.filter = -1;
+				scaled.key = 0;
+			}
 			m_followPending = true;
 		}
 	}
@@ -2894,7 +2904,8 @@ protected:
 		};
 		const std::vector<std::vector<Tap>> tx = makeTaps(sw, width), ty = makeTaps(sh, height);
 		std::vector<float> sum(static_cast<size_t>(width) * 4);
-		dst.setSize(width, height);
+		if (!dst.setSize(width, height))
+			return false;
 		for (unsigned y = 0; y < height; ++y)
 		{
 			std::fill(sum.begin(), sum.end(), 0.f);
@@ -2937,7 +2948,8 @@ protected:
 			const bool down = filter == RESAMPLE_POINT_CENTER_DOWN || filter == RESAMPLE_POINT_END;
 			return static_cast<unsigned>((twicePos * srcSize - (down ? 1 : 0)) / (2ULL * dstSize));
 		};
-		dst.setSize(width, height);
+		if (!dst.setSize(width, height))
+			return false;
 		for (unsigned y = 0; y < height; ++y)
 		{
 			const unsigned char *s = src.scanLine(sourcePos(y, sh, height));
@@ -2980,13 +2992,17 @@ protected:
 		FreeImage_Unload(linear);
 		if (!resized)
 			return false;
+		if (!dst.setSize(width, height))
+		{
+			FreeImage_Unload(resized);
+			return false;
+		}
 		std::vector<unsigned char> toSRGB(65536);
 		for (int i = 0; i < 65536; ++i)
 		{
 			const double v = i / 65535.0;
 			toSRGB[i] = static_cast<unsigned char>(255.0 * (v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1 / 2.4) - 0.055) + 0.5);
 		}
-		dst.setSize(width, height);
 		for (unsigned y = 0; y < height; ++y)
 		{
 			const FIRGBA16 *s = reinterpret_cast<const FIRGBA16 *>(FreeImage_GetScanLine(resized, height - 1 - y));
@@ -3046,24 +3062,56 @@ protected:
 			RESAMPLE_BROWSER_PAGE, RESAMPLE_BROWSER_CANVAS, RESAMPLE_BROWSER_BITMAP, RESAMPLE_BROWSER_STEPS };
 		const std::vector<int>& filters = up ? enlargers : shrinkers;
 		const size_t count = filters.size();
-		std::vector<Image> resized(count);
-		std::vector<double> diff(count);
-		const auto tryFilter = [&](size_t i)
+		// Every result is as large as the image to be made, so only as many filters run at once as
+		// there are processors (two in a 32-bit process, whose address space is small), and only the
+		// best result is kept, besides that of Lanczos3 when enlarging.
+		const unsigned workers = sizeof(void *) == 4 ? 2u : (std::max)(1u, std::thread::hardware_concurrency());
+		std::vector<double> diff(count, DBL_MAX);
+		Image bestImage, lanczosImage;
+		size_t bestIndex = count;
+		std::atomic<size_t> next(0);
+		std::mutex mutex;
+		const auto tryFilters = [&]()
 		{
-			diff[i] = ResizeImageWith(src, resized[i], width, height, filters[i]) ? MeanAbsoluteDifference(resized[i], *ref) : DBL_MAX;
+			for (size_t i; (i = next++) < count; )
+			{
+				Image image;
+				if (!ResizeImageWith(src, image, width, height, filters[i]))
+					continue;
+				const double d = MeanAbsoluteDifference(image, *ref);
+				std::lock_guard<std::mutex> lock(mutex);
+				diff[i] = d;
+				if (up && i == count - 1)
+					lanczosImage.getFipImage()->swap(*image.getFipImage());
+				else if (bestIndex == count || d < diff[bestIndex] || (d == diff[bestIndex] && i < bestIndex))
+				{
+					bestIndex = i;
+					bestImage.getFipImage()->swap(*image.getFipImage());
+				}
+			}
 		};
-		std::vector<std::future<void>> tries;
-		for (size_t i = 0; i < count; ++i)
-			tries.push_back(std::async(std::launch::async, tryFilter, i));
-		for (std::future<void>& t : tries)
-			t.get();
+		std::vector<std::future<void>> tasks;
+		try
+		{
+			for (unsigned i = 1; i < workers && i < count; ++i)
+				tasks.push_back(std::async(std::launch::async, tryFilters));
+		}
+		catch (const std::exception&)
+		{
+			// no more threads: the ones running and this one do the work
+		}
+		tryFilters();
+		for (std::future<void>& task : tasks)
+			task.get();
 		size_t best = std::min_element(diff.begin(), diff.end()) - diff.begin();
 		if (up && diff[best] > 0.95 * diff.back())
 			best = count - 1;   // Lanczos3
 		if (diff[best] == DBL_MAX)
 			return false;
 		chosen = filters[best];
-		dst.getFipImage()->swap(*resized[best].getFipImage());
+		dst.getFipImage()->swap(*((up && best == count - 1) ? lanczosImage : bestImage).getFipImage());
+		bestImage.clear();
+		lanczosImage.clear();
 		// Below this, the copy is explained but for rounding
 		if (up || diff[best] < 0.1)
 			return true;
@@ -3073,8 +3121,15 @@ protected:
 			if (filter == RESAMPLE_FITTED_THUMBNAIL && !ResizeImageThumbnailPoints(src, points, width, height))
 				break;
 			FittedFilter fit;
-			if (!fit.Fit(filter == RESAMPLE_FITTED ? src : points, *ref) || !ResizeImageWith(src, made, width, height, filter, fit))
-				continue;
+			try
+			{
+				if (!fit.Fit(filter == RESAMPLE_FITTED ? src : points, *ref) || !ResizeImageWith(src, made, width, height, filter, fit))
+					continue;
+			}
+			catch (const std::exception&)
+			{
+				break;
+			}
 			const double d = MeanAbsoluteDifference(made, *ref);
 			if (d >= 0.95 * diff[best])
 				continue;
@@ -3091,29 +3146,36 @@ protected:
 	 */
 	static bool ResizeImageWith(const Image& src, Image& dst, unsigned width, unsigned height, int filter, const FittedFilter& fitted = FittedFilter())
 	{
-		Image points;
-		switch (filter)
+		try
 		{
-		case RESAMPLE_AREA:
-			return ResizeImageArea(src, dst, width, height);
-		case RESAMPLE_LINEAR_LIGHT:
-			return ResizeImageLinearLight(src, dst, width, height);
-		case RESAMPLE_POINT_CENTER:
-		case RESAMPLE_POINT_CENTER_DOWN:
-		case RESAMPLE_POINT_CORNER:
-		case RESAMPLE_POINT_END:
-			return ResizeImagePoint(src, dst, width, height, filter);
-		case RESAMPLE_BROWSER_PAGE:
-		case RESAMPLE_BROWSER_CANVAS:
-		case RESAMPLE_BROWSER_BITMAP:
-		case RESAMPLE_BROWSER_STEPS:
-			return BrowserResize::Resize(src, dst, width, height, static_cast<BrowserResize::Way>(filter - RESAMPLE_BROWSER_PAGE));
-		case RESAMPLE_FITTED:
-			return fitted.Resize(src, dst, width, height);
-		case RESAMPLE_FITTED_THUMBNAIL:
-			return ResizeImageThumbnailPoints(src, points, width, height) && fitted.Resize(points, dst, width, height);
-		default:
-			return ResizeImage(src, dst, width, height, static_cast<FREE_IMAGE_FILTER>(filter));
+			Image points;
+			switch (filter)
+			{
+			case RESAMPLE_AREA:
+				return ResizeImageArea(src, dst, width, height);
+			case RESAMPLE_LINEAR_LIGHT:
+				return ResizeImageLinearLight(src, dst, width, height);
+			case RESAMPLE_POINT_CENTER:
+			case RESAMPLE_POINT_CENTER_DOWN:
+			case RESAMPLE_POINT_CORNER:
+			case RESAMPLE_POINT_END:
+				return ResizeImagePoint(src, dst, width, height, filter);
+			case RESAMPLE_BROWSER_PAGE:
+			case RESAMPLE_BROWSER_CANVAS:
+			case RESAMPLE_BROWSER_BITMAP:
+			case RESAMPLE_BROWSER_STEPS:
+				return BrowserResize::Resize(src, dst, width, height, static_cast<BrowserResize::Way>(filter - RESAMPLE_BROWSER_PAGE));
+			case RESAMPLE_FITTED:
+				return fitted.Resize(src, dst, width, height);
+			case RESAMPLE_FITTED_THUMBNAIL:
+				return ResizeImageThumbnailPoints(src, points, width, height) && fitted.Resize(points, dst, width, height);
+			default:
+				return ResizeImage(src, dst, width, height, static_cast<FREE_IMAGE_FILTER>(filter));
+			}
+		}
+		catch (const std::exception&)
+		{
+			return false; // out of memory, most likely
 		}
 	}
 

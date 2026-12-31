@@ -20,6 +20,7 @@
 #include "image.hpp"
 #include <algorithm>
 #include <cmath>
+#include <new>
 #include <vector>
 
 /**
@@ -101,7 +102,8 @@ private:
 			return p;
 		};
 		const std::vector<Place> px = places(src.width(), width), py = places(src.height(), height);
-		dst.setSize(width, height);
+		if (!dst.setSize(width, height))
+			throw std::bad_alloc();
 		for (unsigned y = 0; y < height; ++y)
 		{
 			const unsigned char *upper = src.scanLine(py[y].first), *lower = src.scanLine(py[y].second);
@@ -132,7 +134,9 @@ private:
 			const unsigned dw = (std::max)(w / 2, 1u), dh = (std::max)(h / 2, 1u);
 			const auto weights = [](unsigned size) { return size == 1 ? std::vector<int>{ 4 } : size % 2 ? std::vector<int>{ 1, 2, 1 } : std::vector<int>{ 2, 2 }; };
 			const std::vector<int> wx = weights(w), wy = weights(h);
-			Image half(dw, dh);
+			Image half;
+			if (!half.setSize(dw, dh))
+				throw std::bad_alloc();
 			for (unsigned y = 0; y < dh; ++y)
 			{
 				unsigned char *d = half.scanLine(y);
